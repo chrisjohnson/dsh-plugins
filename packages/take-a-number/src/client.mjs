@@ -274,23 +274,47 @@ window.__ModuleLoader__.load({
 			var busy = b[0], setBusy = b[1];
 			var n = React.useState(null);
 			var notice = n[0], setNotice = n[1];
-			if (!sessionId || !snapshot) return null;
+			// KAN-106: the daemon only flushes a status frame when queue state
+			// changes (its 15 s keepalive is dropped by the client feed), so a
+			// static queue would freeze this dock at the enqueue-time value —
+			// "0s" forever. A local 1 s tick re-renders the dock and the wait is
+			// extrapolated from the frame's asOf below. Both hooks run
+			// UNCONDITIONALLY, before the early returns, so the hook order never
+			// depends on queue state (Rules of Hooks gate: check-plugin-hooks.mjs).
+			var setTick = React.useState(0)[1];
+			// Which waiters belong to THIS session's main call? Computed before the
+			// early returns so the effect can decide whether to arm the tick.
 			var mine = [];
-			(snapshot.queues || []).forEach(function (queue) {
+			((snapshot && snapshot.queues) || []).forEach(function (queue) {
 				(queue.waiters || []).forEach(function (waiter) {
 					// Only a main request is "your work waiting"; title/compaction
 					// calls can queue while the main call is happily streaming.
 					if (waiter.session === sessionId && waiter.kind === "call") mine.push(Object.assign({ queue: queue.id, total: (queue.waiters || []).length }, waiter));
 				});
 			});
+			var waiting = mine.length > 0;
+			React.useEffect(function () {
+				if (!waiting) return undefined;
+				var id = setInterval(function () { setTick(function (x) { return x + 1; }); }, 1000);
+				return function () { clearInterval(id); };
+			}, [waiting]);
+			if (!sessionId || !snapshot) return null;
 			if (mine.length === 0) return null;
 			var first = mine[0];
+			// waitedMs is exact at frame time; add the wall-clock time since that
+			// frame so the counter moves between frames. max(0, …) guards a browser
+			// clock behind the daemon's. Fall back to the plain waitedMs when the
+			// frame carried no usable asOf.
+			var asOf = snapshot.asOf;
+			var waitedMs = (typeof asOf === "number" && isFinite(asOf))
+				? first.waitedMs + Math.max(0, Date.now() - asOf)
+				: first.waitedMs;
 			return h("div", { className: "tn-dock", role: "status" },
 				h("span", { children: "Waiting for model capacity" }),
 				h("span", { className: "tn-grow" },
 					h("span", { className: "tn-mono", children: first.queue + "/" + (first.model || "?") }),
 					" · position " + first.position + " of " + first.total +
-					" · waiting " + fmtMs(first.waitedMs) + ". Inference has not started."),
+					" · waiting " + fmtMs(waitedMs) + ". Inference has not started."),
 				notice ? h("span", { className: "tn-dim", children: notice }) : null,
 				h("button", {
 					className: "tn-btn danger", disabled: busy,
