@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- The in-chat "Waiting for model capacity" dock now counts the wait up in
+  realtime (KAN-106). The daemon only flushes a status frame when queue state
+  changes, and its 15 s keepalive frames are dropped by the client feed, so a
+  session sitting alone in a static queue never received a new frame and the
+  dock froze at the enqueue-time value — "0s" forever. The dock now renders
+  `waitedMs + (Date.now() - snapshot.asOf)` (every status frame carries `asOf`,
+  and `waitedMs` is exact at frame time) and re-renders on a local 1 s tick,
+  armed only while this session has a queued main call and cleared on unmount.
+  Client-half regression test added.
+
 ## [0.1.9] - 2026-11-18
 
 ### Fixed
