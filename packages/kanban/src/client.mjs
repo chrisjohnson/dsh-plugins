@@ -2412,6 +2412,29 @@ var CSS =
 				setForm(next);
 			}
 
+			// KAN-107: the board asks before it throws a half-written ticket away,
+			// and this is the answer it asks for — written into the parent's ref
+			// during render and never read by this form. Deliberately not a hook
+			// and not a piece of state: the form's hook order stays exactly what it
+			// was (see the Rules-of-Hooks note above), and the value only has to be
+			// current at the moment a dismissal is clicked, which a render-time
+			// assignment guarantees. Dirty means anything the person could lose:
+			// text in one of the three free fields, a pending image, or a choice
+			// moved off the value the form opened with.
+			var dirty = form.title !== "" || form.body !== "" || form.acceptance !== ""
+				|| imgs.drafts.length > 0
+				|| form.workspace !== (props.defaultWorkspace || "")
+				|| form.status !== "backlog"
+				|| form.timing !== "at_pickup"
+				|| form.questions !== "interactive"
+				|| Number(form.priority) !== 0
+				|| Boolean(form.allowPaid)
+				|| Number(form.budget) !== 0
+				|| form.worktree !== null
+				|| form.preset !== ""
+				|| form.writeMode !== "workspace-write";
+			if (props.dirtyRef) props.dirtyRef.current = dirty;
+
 			// KAN-77: the workspace box is free text with a filter under it. Typing
 			// narrows the registry list; clicking or Enter on a row writes that
 			// workspace's path into the field, exactly like picking an address
@@ -3693,6 +3716,17 @@ var CSS =
 			var detailProblem = dpState[0], setDetailProblem = dpState[1];
 			var c = React.useState(false);
 			var creating = c[0], setCreating = c[1];
+			// KAN-107: does the open New ticket dialog hold anything the person
+			// typed? CreateForm answers it into this ref on every render (it owns
+			// the fields); the board reads it only when a dismissal is asked for.
+			// A ref rather than state on purpose: the answer matters at one moment,
+			// and re-rendering the whole board on every keystroke buys nothing.
+			var createDirtyRef = React.useRef(false);
+			// KAN-107: true while the "close anyway?" confirm is up over the form.
+			// Unconditional state, like every other flag here — the board's hook
+			// order must never depend on whether a prompt is showing.
+			var dc = React.useState(false);
+			var discardCreate = dc[0], setDiscardCreate = dc[1];
 			var v = React.useState("board");
 			var view = v[0], setView = v[1];
 			var analytics = React.useState(null);
@@ -3891,6 +3925,19 @@ var CSS =
 			// plugin release does not exist in the live orchestrator until it is
 			// retired — and retiring it keeps its transcript out of the open list.
 
+			// KAN-107: the one way out of the New ticket dialog. The × button, a
+			// backdrop click and Escape all arrive through the Modal's onClose and
+			// the form's Cancel button through CreateForm's, so guarding this one
+			// function covers every dismissal. With text in the form it asks first
+			// (the confirm below); a pristine form closes straight away.
+			function closeCreating() {
+				if (createDirtyRef.current) {
+					setDiscardCreate(true);
+					return;
+				}
+				setCreating(false);
+			}
+
 			var columns = board ? board.columns : { backlog: [], working: [], done: [], discarded: [] };
 			var allTickets = Object.keys(columns).reduce(function (list, column) { return list.concat(columns[column] || []); }, []);
 			// Done and Discarded share one column, newest closed first (the host
@@ -3975,7 +4022,35 @@ var CSS =
 				),
 				h("div", { className: "kb-body", ref: bodyRef },
 					notice || live.error || detailProblem || orchNews.text ? h("div", { className: "kb-notice" }, notice || live.error || detailProblem || orchNews.text) : null,
-					h(Modal, { open: creating, title: "New ticket", onClose: function () { setCreating(false); } }, h(CreateForm, { workspaces: workspaces, worktreeAvailable: Boolean(capabilities.worktree), presets: capabilities.presets || null, defaultWorkspace: defaultWorkspace, onClose: function () { setCreating(false); }, onCreated: function (ticket, workspace) { if (workspace) setLastWorkspace(workspace); setCreating(false); setSelectedId(ticket.id); loadBoard(); } })),
+					h(Modal, {
+						open: creating,
+						title: "New ticket",
+						onClose: closeCreating
+					}, h(CreateForm, {
+						workspaces: workspaces,
+						worktreeAvailable: Boolean(capabilities.worktree),
+						presets: capabilities.presets || null,
+						defaultWorkspace: defaultWorkspace,
+						dirtyRef: createDirtyRef,
+						onClose: closeCreating,
+						onCreated: function (ticket, workspace) {
+							if (workspace) setLastWorkspace(workspace);
+							createDirtyRef.current = false;
+							setCreating(false);
+							setSelectedId(ticket.id);
+							loadBoard();
+						}
+					})),
+					// KAN-107: the guard on a dirty dismissal, same shape as the
+					// discard-ticket confirm under it. Only the topmost dialog
+					// answers Escape, so ×, the backdrop and Escape here close the
+					// prompt alone and leave the half-written ticket on screen.
+					h(Modal, { open: discardCreate, title: "Discard ticket", onClose: function () { setDiscardCreate(false); } },
+						h("div", { className: "kb-form" },
+							h("div", { className: "kb-hint", children: "Close the new ticket dialog? The text you typed will be lost." }),
+							h("div", { className: "kb-row" },
+								h("button", { className: "kb-btn", onClick: function () { setDiscardCreate(false); }, children: "Keep editing" }),
+								h("button", { className: "kb-btn danger", onClick: function () { createDirtyRef.current = false; setCreating(false); setDiscardCreate(false); }, children: "Discard" })))),
 					h(Modal, { open: confirmDiscard !== null, title: "Discard ticket", onClose: function () { setConfirmDiscard(null); } },
 						h("div", { className: "kb-form" },
 							h("div", { className: "kb-hint", children: confirmTicket ? "Discard " + confirmTicket.key + " - " + confirmTicket.title + "? It moves to the Done / Discarded column as Discarded and stops any sessions working on it." : "Discard this ticket? It moves to the Done / Discarded column as Discarded." }),
