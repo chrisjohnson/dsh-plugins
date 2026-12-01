@@ -5,6 +5,28 @@
 
 ## Unreleased
 
+## 0.47.0
+
+### Added
+
+- **Dismissing the New ticket dialog now asks before it throws your text away
+  (KAN-107).** Every way out of the dialog — the × button, a click on the
+  backdrop, Escape, and the form's own Cancel — closed it outright, so a
+  half-written ticket was gone on a stray keypress with no prompt and no undo.
+  The dialog now remembers whether it holds anything you typed: when it does,
+  a dismissal opens a small confirm — "Close the new ticket dialog? The text
+  you typed will be lost." — with **Keep editing**, which leaves the form and
+  its text exactly as they were, and **Discard**, which closes both.
+  - "Anything you typed" covers the title, the body, the acceptance lines, a
+    pasted or picked image, and any choice moved off its opening value
+    (workspace, initial status, planning, questions, priority, allow-paid,
+    budget, worktree, preset, write mode). A pristine form still dismisses
+    silently: the prompt only appears when there is something to lose.
+  - The confirm is a dialog on top of the form, and the board's modal stack
+    already lets only the topmost dialog answer Escape, so Escape at that
+    point closes the prompt alone and the ticket stays on screen. Creating a
+    ticket clears the dirty answer, so the next dialog opens fresh.
+
 ## 0.46.1
 
 ### Fixed
