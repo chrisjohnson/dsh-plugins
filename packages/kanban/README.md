@@ -1077,6 +1077,18 @@ clears it.
 The **Worktree** switch sits in this same row, beside the workspace it applies
 to, instead of on a row of its own at the bottom of the form.
 
+### Dismissing the new-ticket dialog (0.47.0)
+
+The dialog asks before it throws anything away. Every way out — the × button, a
+backdrop click, Escape, and the form's **Cancel** — goes through one guarded
+close. If the form holds text in the title, body or acceptance, a pending image,
+or any choice moved off the value it opened with, a confirm appears: **Keep
+editing** leaves the dialog and everything typed exactly as they were,
+**Discard** closes both. A pristine form still closes on the first dismissal,
+because there is nothing to lose. The confirm is a dialog stacked on the form,
+and only the topmost dialog answers Escape, so Escape there closes the prompt
+alone and the ticket stays on screen.
+
 ### How the board stays current
 
 A visible board holds one long-lived `POST /api/kanban/stream` response of
