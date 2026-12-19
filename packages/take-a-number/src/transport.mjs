@@ -17,3 +17,55 @@ export function buildClient(config, instance, { TanClient, TanHttpClient }) {
   }
   return { client: new TanClient({ ...common, sock: config.sock, tcp: config.tcp }), transport: 'socket' };
 }
+
+/**
+ * The daemon's status over HTTP (GET /api/status, the same document the dashboard reads), for the Activity panel: TanHttpClient has no `status()` or `events()`
+ * (those are the socket client's). Resolves to the status object, or null when the daemon is unreachable or answers an error: the panel then shows its degraded
+ * state, it never throws into dsh.
+ * @param {{http: string}} config
+ * @param {{token?: string, fetchImpl?: typeof fetch, timeoutMs?: number}} [options]
+ * @returns {() => Promise<object|null>}
+ */
+export function httpStatus(config, { token = '', fetchImpl = (...a) => globalThis.fetch(...a), timeoutMs = 3000 } = {}) {
+  const url = String(config.http).replace(/\/+$/, '') + '/api/status';
+  return async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    try {
+      const response = await fetchImpl(url, {
+        headers: { accept: 'application/json', ...(token !== '' ? { authorization: `Bearer ${token}` } : {}) },
+        signal: controller.signal,
+      });
+      if (!response.ok) return null;
+      const body = await response.json();
+      return body !== null && typeof body === 'object' ? body : null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
+
+/**
+ * A push channel made of polls, for a transport with no event stream: calls `produce()` every `intervalMs` and hands each non-null result to `cb`.
+ * Returns the function that stops it. A producer that throws or hangs does not stop the polling and never overlaps itself.
+ */
+export function pollEvents(produce, cb, { intervalMs = 2000, setIntervalImpl = setInterval, clearIntervalImpl = clearInterval } = {}) {
+  let busy = false;
+  const timer = setIntervalImpl(async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      const frame = await produce();
+      if (frame !== null && frame !== undefined) cb(frame);
+    } catch {
+      // the next poll tries again
+    } finally {
+      busy = false;
+    }
+  }, intervalMs);
+  if (typeof timer?.unref === 'function') timer.unref();
+  return () => clearIntervalImpl(timer);
+}

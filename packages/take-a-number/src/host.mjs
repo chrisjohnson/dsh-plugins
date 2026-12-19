@@ -11,7 +11,7 @@ import { TanClient, TanHttpClient, withLease } from 'take-a-number/client';
 
 import { ConfigError, deriveInstance, isEnabled, queueFor, resolveConfig } from './config.mjs';
 import { gatedStream } from './gate.mjs';
-import { buildClient } from './transport.mjs';
+import { buildClient, httpStatus, pollEvents } from './transport.mjs';
 
 const PLUGIN_NAME = 'dsh-take-a-number';
 const API_BASE = '/api/takeANumber';
@@ -46,6 +46,9 @@ export default class TakeANumber extends Service {
     this.started = true;
     const { client, transport } = buildClient(this.config, deriveInstance(process.env), { TanClient, TanHttpClient });
     this.client = client;
+    this.transport = transport;
+    // TanHttpClient has no status() or events() (the socket client's): the panel reads GET /api/status and polls it.
+    this.httpStatus = transport === 'http' ? httpStatus(this.config, { token: process.env.TAN_AUTH_TOKEN ?? '' }) : null;
     this.log.info('take-a-number transport: %s', transport === 'http' ? this.config.http : this.config.sock + ' (tcp ' + this.config.tcp + ')');
     // The socket client reports outages as events; the HTTP client has no events (it degrades silently and retries after a pause).
     if (typeof this.client.on === 'function') {
@@ -149,7 +152,7 @@ export default class TakeANumber extends Service {
 
   async snapshot() {
     this.#touchMeta();
-    const status = await this.client?.status();
+    const status = this.httpStatus !== null && this.httpStatus !== undefined ? await this.httpStatus() : await this.client?.status?.();
     if (status === null || status === undefined) {
       return {
         ok: false,
@@ -175,7 +178,7 @@ export default class TakeANumber extends Service {
   }
 
   async cancelWaiter(waiterId) {
-    return { cancelled: (await this.client?.cancel(waiterId))?.cancelled === true };
+    return { cancelled: (await this.client?.cancel?.(waiterId))?.cancelled === true };
   }
 
   /** Browser-facing config: the dashboard URL the Activity panel iframes. */
@@ -266,7 +269,9 @@ export default class TakeANumber extends Service {
           controller.enqueue(encoder.encode(`${JSON.stringify(frame)}\n`));
         };
         try {
-          clientSub = this.client?.events((frame) => push(frame));
+          clientSub = this.httpStatus
+            ? pollEvents(() => this.snapshot(), (frame) => push(frame))
+            : this.client?.events((frame) => push(frame));
         } catch {
           clientSub = null;
         }
