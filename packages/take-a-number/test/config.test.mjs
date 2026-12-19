@@ -63,3 +63,22 @@ test('isEnabled', () => {
   assert.equal(isEnabled(on), true);
   assert.equal(isEnabled(off), false);
 });
+
+// HTTP transport (the lease API over HTTP, for a harness with no route to the daemon's socket).
+test('http defaults to empty (the socket client) and accepts an http(s) URL', async () => {
+  const { resolveConfig } = await import('../src/config.mjs');
+  assert.equal(resolveConfig({}, {}).config.http, '');
+  assert.equal(resolveConfig({ http: 'https://take-a-number.k.example.net' }, {}).config.http, 'https://take-a-number.k.example.net');
+});
+
+test('http rejects a non-URL or a non-string', async () => {
+  const { resolveConfig } = await import('../src/config.mjs');
+  assert.throws(() => resolveConfig({ http: 'take-a-number.k.example.net' }, {}), /http/);
+  assert.throws(() => resolveConfig({ http: 5 }, {}), /http/);
+});
+
+test('TAN_HTTP overrides the config, and a bad TAN_HTTP refuses the boot', async () => {
+  const { resolveConfig } = await import('../src/config.mjs');
+  assert.equal(resolveConfig({}, { TAN_HTTP: 'http://tan.internal:4100' }).config.http, 'http://tan.internal:4100');
+  assert.throws(() => resolveConfig({}, { TAN_HTTP: 'nope' }), /TAN_HTTP/);
+});

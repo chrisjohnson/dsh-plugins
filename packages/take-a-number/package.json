@@ -41,7 +41,7 @@
     "url": "https://github.com/chrisjohnson/dsh-plugins/issues"
   },
   "dependencies": {
-    "take-a-number": "git+https://github.com/chrisjohnson/take-a-number.git#v0.4.1"
+    "take-a-number": "git+https://github.com/chrisjohnson/take-a-number.git#v0.13.0"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": ">=0.2.0-rc.2 <0.3.0-0 || >=0.3.0-0"

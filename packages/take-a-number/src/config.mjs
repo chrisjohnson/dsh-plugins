@@ -12,6 +12,12 @@ export const DEFAULT_CONFIG = {
   sock: '/run/take-a-number/tan.sock',
   /** TCP fallback of the take-a-number daemon (loopback only). // verify-allow: no-deployment-leaks */
   tcp: '127.0.0.1:4100',
+  /**
+   * Base URL of the daemon's HTTP lease API (for a harness that cannot reach the Unix socket or a loopback port, for example in a pod).
+   * Empty (the default) keeps the socket/TCP client. When set, `sock` and `tcp` are not used. The bearer token, if the daemon needs one,
+   * is read from the environment (TAN_AUTH_TOKEN), never from this file.
+   */
+  http: '',
   /** `{provider, queue}` entries: which take-a-number queue a provider route uses. */
   queues: [],
   /**
@@ -50,7 +56,7 @@ function clone(value) {
 /**
  * Merge a deployment config over the defaults and validate it.
  * Unknown keys warn; wrong types and duplicate providers refuse the boot.
- * Environment overrides (TAN_SOCK, TAN_TCP) are applied before deployment
+ * Environment overrides (TAN_SOCK, TAN_TCP, TAN_HTTP) are applied before deployment
  * config so the deployment wins.
  */
 export function resolveConfig(input = {}, env = process.env) {
@@ -68,6 +74,8 @@ export function resolveConfig(input = {}, env = process.env) {
   if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(config.tcp)) {
     throw new ConfigError('must be a loopback address (127.0.0.1[:port] or localhost[:port])', 'tcp');
   }
+  if (typeof config.http !== 'string') throw new ConfigError('must be a string', 'http');
+  if (config.http !== '' && !/^https?:\/\/[^\s/]+(\/\S*)?$/.test(config.http)) throw new ConfigError('must be an http(s) URL', 'http');
   if (!Array.isArray(config.queues)) throw new ConfigError('must be an array', 'queues');
   if (typeof config.dashboardUrl !== 'string') throw new ConfigError('must be a string', 'dashboardUrl');
   if (config.dashboardUrl !== '' && !/^https?:\/\/\S+$/.test(config.dashboardUrl)) {
@@ -91,6 +99,10 @@ export function resolveConfig(input = {}, env = process.env) {
   // Environment overrides, then the deployment config (already merged in).
   if (isNonEmptyString(env.TAN_SOCK)) config.sock = env.TAN_SOCK;
   if (isNonEmptyString(env.TAN_TCP)) config.tcp = env.TAN_TCP;
+  if (isNonEmptyString(env.TAN_HTTP)) {
+    if (!/^https?:\/\/[^\s/]+(\/\S*)?$/.test(env.TAN_HTTP)) throw new ConfigError('TAN_HTTP must be an http(s) URL', 'http');
+    config.http = env.TAN_HTTP;
+  }
 
   return { config, warnings };
 }
