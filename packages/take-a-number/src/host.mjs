@@ -7,10 +7,11 @@
  // plugin serves shows box-wide activity, not just this process.
 
 import { Service } from '@deepseek-ai/cordis';
-import { TanClient, withLease } from 'take-a-number/client';
+import { TanClient, TanHttpClient, withLease } from 'take-a-number/client';
 
 import { ConfigError, deriveInstance, isEnabled, queueFor, resolveConfig } from './config.mjs';
 import { gatedStream } from './gate.mjs';
+import { buildClient } from './transport.mjs';
 
 const PLUGIN_NAME = 'dsh-take-a-number';
 const API_BASE = '/api/takeANumber';
@@ -43,17 +44,14 @@ export default class TakeANumber extends Service {
   async start() {
     if (this.started) return;
     this.started = true;
-    this.client = new TanClient({
-      sock: this.config.sock,
-      tcp: this.config.tcp,
-      harness: 'dsh',
-      instance: deriveInstance(process.env),
-      // dsh cannot inject a per-call header (GenerateOptions has no `headers`
-      // field), so it admits by self-identity alone — one request per grant.
-      capability: 'static',
-    });
-    this.client.on('degraded', () => this.log.warn('take-a-number daemon unreachable — passing model calls through (fail-open)'));
-    this.client.on('restored', () => this.log.info('take-a-number daemon restored — gating resumed'));
+    const { client, transport } = buildClient(this.config, deriveInstance(process.env), { TanClient, TanHttpClient });
+    this.client = client;
+    this.log.info('take-a-number transport: %s', transport === 'http' ? this.config.http : this.config.sock + ' (tcp ' + this.config.tcp + ')');
+    // The socket client reports outages as events; the HTTP client has no events (it degrades silently and retries after a pause).
+    if (typeof this.client.on === 'function') {
+      this.client.on('degraded', () => this.log.warn('take-a-number daemon unreachable — passing model calls through (fail-open)'));
+      this.client.on('restored', () => this.log.info('take-a-number daemon restored — gating resumed'));
+    }
     await this.client.connect();
     this.gateDisposer = this.ctx.on(
       'llm/stream',

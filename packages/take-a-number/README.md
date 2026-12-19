@@ -27,6 +27,7 @@ The bundle layer ships an empty `config:` block; the plugin resolves
 | `enabled`  | —           | `true`                        | `false` mounts the plugin without gating (inspection mode).    |
 | `sock`     | `TAN_SOCK`  | `/run/take-a-number/tan.sock` | UDS path of the take-a-number daemon.                          |
 | `tcp`      | `TAN_TCP`   | `127.0.0.1:4100`              | TCP fallback; must be loopback.                                |
+| `http`     | `TAN_HTTP`  | `""`                          | Base URL of the daemon's **HTTP lease API**. When set, `sock` and `tcp` are not used and the plugin queues over the network (a pod, another host). A bearer token, if the daemon requires one, is `TAN_AUTH_TOKEN`. Empty keeps the socket client. |
 | `queues`   | —           | `[]`                          | `[{provider, queue}]` — which daemon queue a provider route uses. |
 | `dashboardUrl` | —       | `""`                          | Public URL of the daemon's **standard dashboard**. The Activity page iframes it instead of re-rendering the queue. Must be an `http(s)` URL; empty (the default) leaves the page with a notice naming this key instead of a dashboard. |
 

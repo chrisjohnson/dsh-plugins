@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `http` config key (env `TAN_HTTP`): the base URL of the daemon's HTTP lease API. When set the plugin uses the library's `TanHttpClient` instead of the Unix
+  socket / loopback TCP client, so a harness with no route to the daemon's socket (a pod, another host) can queue. The bearer token, if the daemon requires one,
+  is read from `TAN_AUTH_TOKEN` (never from the config file). Empty (the default) keeps the socket client, so existing deployments are unchanged.
+- `src/transport.mjs`: the choice of client in a module with no harness imports, with tests.
+
+### Changed
+
+- Depends on `take-a-number` `v0.13.0` (was `v0.4.1`): the HTTP client, and the socket client's error handler. With v0.4.1 and no daemon on loopback, a refused
+  connection was an uncaught exception and killed dsh on its first model call (found moving dsh into a Kubernetes pod).
+
 ## [0.1.10] - 2026-12-01
 
 ### Fixed
