@@ -7,7 +7,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { analyzeTail, boundSummary, countConsecutiveKicks, decide, PLUGIN_SOURCE_KIND } from '../src/decide.mjs'
+import { analyzeStoppingTail, analyzeTail, boundSummary, countConsecutiveKicks, decide, decideAtTurnStopping, PLUGIN_SOURCE_KIND, streamFinishKind } from '../src/decide.mjs'
 import { DEFAULT_CONFIG } from '../src/config.mjs'
 
 const settings = { ...DEFAULT_CONFIG, cooldownMs: 0, maxConsecutiveKicks: 3 }
@@ -310,4 +310,125 @@ test('a genuine user message resets the counter after error kicks', () => {
   const d = decide({ ...base, events, settings: withError })
   assert.equal(d.action, 'kick')
   assert.equal(d.consecutive, 1)
+})
+
+// ---------------------------------------------------------------------------
+// The synchronous door: `agent/turn-stopping` decides from the terminal finish
+// chunk already durable in the last assistant message, before any turn/end
+// exists. Events here are shaped like the driver's log at that moment:
+// [..., user/message (the claimed kick), turn/start, step/start,
+// assistant/message (with its compacted stream), step/end].
+
+// A compacted delta run (what the accumulator packs text into) and the raw
+// finish record that is never packed (AssistantStreamRecord in dsh-llm).
+const packedRun = { type: 'text-chunks', time0: 1, index: 0, dt: [1], texts: ['hello'] }
+const finishRecord = (kind) => ({ type: 'chunk', time: 2, chunk: { type: 'finish', reason: { kind } } })
+const stopAssistant = (content, finishKind, extra = {}) => ({
+  type: 'assistant/message',
+  data: {
+    turn,
+    step: 1,
+    message: { role: 'assistant', content, source: { kind: 'model' } },
+    stream: finishKind === undefined ? [packedRun] : [packedRun, finishRecord(finishKind)],
+    ...extra,
+  },
+})
+const stepEnd = () => ({ type: 'step/end', data: { turn, step: 1 } })
+// One whole stopping turn: no turn/end yet, the driver has not committed it.
+const stoppingMaxTokens = () => [turnStart(), stopAssistant([reasoning('thinking'), text('partial')], 'max-tokens'), stepEnd()]
+const stoppingCompleted = (content = [text('done')]) => [turnStart(), stopAssistant(content, 'stop'), stepEnd()]
+
+test('streamFinishKind reads the terminal finish chunk out of the compacted stream', () => {
+  assert.equal(streamFinishKind(stopAssistant([text('x')], 'max-tokens')), 'max-tokens')
+  assert.equal(streamFinishKind(stopAssistant([text('x')], 'stop')), 'stop')
+  // No finish chunk (the assembler defaults to stop): undefined, not a crash.
+  assert.equal(streamFinishKind({ data: { stream: [packedRun] } }), undefined)
+  assert.equal(streamFinishKind({ data: {} }), undefined)
+  assert.equal(streamFinishKind(undefined), undefined)
+})
+
+test('analyzeStoppingTail: a max-tokens finish is the halt, whatever else the turn streamed', () => {
+  const d = analyzeStoppingTail([userMessage('user'), ...stoppingMaxTokens()], settings)
+  assert.equal(d.action, 'kick')
+  assert.equal(d.flavor, 'max-tokens')
+  assert.equal(analyzeStoppingTail([userMessage('user'), ...stoppingMaxTokens()], { ...settings, kickOnMaxTokens: false }).action, 'none')
+})
+
+test('analyzeStoppingTail: any other finish that reaches the door is a completed step', () => {
+  assert.equal(analyzeStoppingTail([userMessage('user'), ...stoppingCompleted()], settings).why, 'last turn completed')
+  // tool-calls finish with a tool-call block: real content, not a halt.
+  const tool = [turnStart(), stopAssistant([reasoning('x'.repeat(600)), { type: 'tool-call', id: 'c1', name: 'bash', arguments: {} }], 'tool-calls'), stepEnd()]
+  assert.equal(analyzeStoppingTail([userMessage('user'), ...tool], settings).action, 'none')
+  // No finish chunk at all: the assembler's default is stop, same path.
+  assert.equal(analyzeStoppingTail([userMessage('user'), ...stoppingCompleted([text('done')])], settings).action, 'none')
+})
+
+test('analyzeStoppingTail: a reasoning-only completion is a halt here too', () => {
+  const long = 'x'.repeat(DEFAULT_CONFIG.emptyCompletionMinReasoningChars)
+  const empty = [turnStart(), stopAssistant([reasoning(long)], 'stop'), stepEnd()]
+  const d = analyzeStoppingTail([userMessage('user'), ...empty], settings)
+  assert.equal(d.action, 'kick')
+  assert.equal(d.flavor, 'empty-completion')
+  // Below the minimum, or with the switch off, it is just a completed turn.
+  const short = [turnStart(), stopAssistant([reasoning('brief')], 'stop'), stepEnd()]
+  assert.equal(analyzeStoppingTail([userMessage('user'), ...short], settings).action, 'none')
+  assert.equal(analyzeStoppingTail([userMessage('user'), ...empty], { ...settings, kickOnEmptyCompletion: false }).action, 'none')
+})
+
+test('analyzeStoppingTail: a tail that is not a plain model stop decides nothing', () => {
+  // A genuine user message at the tail: recovered or active, never a kick.
+  assert.equal(analyzeStoppingTail([...stoppingMaxTokens(), userMessage('user')], settings).action, 'none')
+  // An interrupted-stream prefix (a cancelled turn) is not a model stop.
+  const interrupted = [turnStart(), stopAssistant([text('half')], 'stop', { interrupted: true }), stepEnd()]
+  assert.equal(analyzeStoppingTail([userMessage('user'), ...interrupted], settings).action, 'none')
+  assert.equal(analyzeStoppingTail([], settings).why, 'empty session')
+  // Defensive: a finish the driver throws past never reaches this door.
+  const errored = [turnStart(), stopAssistant([text('half')], 'error'), stepEnd()]
+  assert.match(analyzeStoppingTail([userMessage('user'), ...errored], settings).why, /error/)
+})
+
+test('decideAtTurnStopping: the same kick as the delayed door, with the same guards', () => {
+  const events = [userMessage('user'), ...stoppingMaxTokens()]
+  const first = decideAtTurnStopping({ ...base, events })
+  assert.equal(first.action, 'kick')
+  assert.equal(first.flavor, 'max-tokens')
+  assert.equal(first.consecutive, 1)
+  assert.equal(first.text, settings.maxTokensKickText)
+  assert.match(first.summary, /1\/3/)
+
+  // The runaway cap: three kicks with no progress, then stop, same strings as decide().
+  let halted = [userMessage('user'), ...stoppingMaxTokens()]
+  const actions = []
+  let last
+  for (let i = 0; i < 4; i++) {
+    const d = decideAtTurnStopping({ ...base, events: halted, lastKickAt: 0 })
+    actions.push(d.action)
+    last = d
+    if (d.action !== 'kick') break
+    halted = [...halted, kickMessage(), ...stoppingMaxTokens()]
+  }
+  assert.deepEqual(actions, ['kick', 'kick', 'kick', 'stop'])
+  assert.match(last.why, /runaway guard/)
+
+  // Cooldown, per-kind switch and subagent scope all hold.
+  const cooled = { ...settings, cooldownMs: 60000 }
+  assert.match(decideAtTurnStopping({ ...base, events, settings: cooled, lastKickAt: base.now - 1000 }).why, /cooldown/)
+  assert.equal(decideAtTurnStopping({ ...base, events, settings: { ...settings, kickOnMaxTokens: false } }).action, 'skip')
+  const sub = decideAtTurnStopping({ ...base, events, isSubagent: true })
+  assert.equal(sub.action, 'skip')
+  assert.equal(sub.scopeSkipped, true)
+
+  // knownKicks closes the same log-lag gap decide() closes.
+  const twoInLog = [userMessage('user'), ...stoppingMaxTokens(), kickMessage(), ...stoppingMaxTokens()]
+  assert.equal(countConsecutiveKicks(twoInLog, settings), 1)
+  const third = decideAtTurnStopping({ ...base, events: twoInLog, settings: { ...settings, maxConsecutiveKicks: 2 }, knownKicks: 2 })
+  assert.equal(third.action, 'stop')
+})
+
+test('the delayed door ignores a tail without a committed turn/end: the two doors cannot both kick one halt', () => {
+  // At the stopping moment the committed tail has no turn/end, so the delayed
+  // analysis (which only reads committed events) sees no boundary yet. The
+  // sync door's kick is therefore the only one for this halt; once the turn/end
+  // commits, the delayed re-analysis sees the claimed kick or the next turn.
+  assert.equal(analyzeTail(stoppingMaxTokens(), settings).why, 'tail has an assistant message after the last turn/end')
 })

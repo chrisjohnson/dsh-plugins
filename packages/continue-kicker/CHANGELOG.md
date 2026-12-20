@@ -5,6 +5,10 @@
 
 ## Unreleased
 
+### Added
+
+- `kickSynchronouslyOnTurnEnd` (default `false`): for the unambiguous halts — a `max-tokens` finish and a reasoning-only empty completion — send the kick at the turn's stop boundary (`agent/turn-stopping`, whose dispatch the driver awaits before re-reading its inbox) instead of `liveKickDelayMs` after the turn end. A kick committed there is claimed by the driver itself, so the continuation turn opens inside the same activity and the agent never goes idle in between: a client that holds one prompt open across turns (the ACP bridge) sees the continuation as part of that prompt, with the continuation's stop reason, instead of as unsolicited updates after a `max_tokens` result. The reason is read from the terminal finish chunk already durable in the last assistant message; `error` and `aborted` turn ends never reach the boundary (they keep the delayed path, and a user abort is never continued synchronously); every guard (the `kickOn*` switches, subagent scope, `maxConsecutiveKicks`, `cooldownMs`) still applies; a kick or a runaway stop through this door suppresses the delayed re-analysis of the same turn end, so a halt is never kicked or logged twice; and the door is fail-open (errors are logged and the halt falls back to the delayed path). See the README, "Kicking at the stop boundary".
+
 ## 0.3.0
 
 ### Added

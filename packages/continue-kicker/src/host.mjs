@@ -17,6 +17,22 @@
 //     delay lets a fast manual recovery land first and sidesteps publish-vs-
 //     persist ordering. It fires on EVERY turn/end, not only kickable ones, so
 //     a completed turn also reaches the decision and resets the runaway counter.
+//   - Synchronous door (opt-in, kickSynchronouslyOnTurnEnd): a per-agent
+//     subscription on `agent/turn-stopping`, the typed event the driver
+//     dispatches at the moment a turn is about to close and THEN re-reads its
+//     inbox. A follow-up committed by a listener there is claimed by the driver
+//     itself: the next turn opens inside the same activity, the agent never
+//     goes idle in between, and a client holding one prompt open across turns
+//     (the ACP bridge) sees the continuation as part of that prompt instead of
+//     as unsolicited updates after it. A `session/event` handler cannot do
+//     this: the store refuses a session append while another append is being
+//     published, and `followup` appends. The door decides from the terminal
+//     finish chunk already durable in the last assistant message (decide.mjs),
+//     runs the same guards, and only ever sees unambiguous halts: `error` and
+//     `aborted` turn ends never reach `agent/turn-stopping`, and `interrupted`
+//     is a load-time synthesis. When it kicks (or the runaway guard stops), the
+//     matching turn/end is marked handled so the delayed watcher does not
+//     re-analyze or re-log the same halt.
 //
 // Every decision, kick or skip, is logged with its reason (see README, "Logging", for where the lines go).
 //
@@ -36,7 +52,7 @@ import { format } from 'node:util'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 
 import { resolveSettings } from './config.mjs'
-import { countConsecutiveKicks, decide, PLUGIN_SOURCE_KIND } from './decide.mjs'
+import { countConsecutiveKicks, decide, decideAtTurnStopping, PLUGIN_SOURCE_KIND } from './decide.mjs'
 
 const PLUGIN_NAME = 'continue-kicker'
 
@@ -66,6 +82,7 @@ export default function continueKicker(ctx, config = {}) {
   const kickCounts = new Map() // sessionId -> consecutive kicks sent since the last reset
   const pendingTimers = new Map() // sessionId -> scheduled re-analysis timer
   const scopeSkipped = new Set() // sessionIds already logged as scope-excluded
+  const syncHandledTurns = new Map() // sessionId -> turn the synchronous door already decided
 
   function isSubagent(agent) {
     const hdr = agent.session?.header ?? {}
@@ -112,6 +129,19 @@ export default function continueKicker(ctx, config = {}) {
       now: Date.now(),
       isSubagent: isSubagent(agent),
       bypassCooldown,
+      knownKicks: trackedKicks(agent.id, events),
+    })
+  }
+
+  /** The synchronous door's analysis: the turn about to close, not a committed tail. */
+  function analyseStopping(agent) {
+    const events = agent.session?.snapshotEvents()
+    return decideAtTurnStopping({
+      events,
+      settings,
+      lastKickAt: lastKick.get(agent.id) ?? 0,
+      now: Date.now(),
+      isSubagent: isSubagent(agent),
       knownKicks: trackedKicks(agent.id, events),
     })
   }
@@ -197,6 +227,12 @@ export default function continueKicker(ctx, config = {}) {
       const onSessionEvent = (_subject, event) => {
         try {
           if (event?.type !== 'turn/end') return
+          // The synchronous door already decided this turn end (kicked, or the
+          // runaway guard stopped): no delayed re-analysis of the same halt.
+          if (settings.kickSynchronouslyOnTurnEnd && syncHandledTurns.get(sessionId) === event.data?.turn) {
+            syncHandledTurns.delete(sessionId)
+            return
+          }
           const existing = pendingTimers.get(sessionId)
           if (existing) clearTimeout(existing)
           const timer = setTimeout(() => {
@@ -210,6 +246,34 @@ export default function continueKicker(ctx, config = {}) {
         }
       }
       agent.ctx.on('session/event', onSessionEvent)
+
+      if (settings.kickSynchronouslyOnTurnEnd) {
+        // The driver awaits this dispatch and then re-reads its inbox, so a
+        // follow-up committed here opens the next turn inside the same
+        // activity: the agent never goes idle between the halt and the kick.
+        // Fail-open everywhere: a throwing door must not break the driver's
+        // turn boundary, and the delayed watcher below still covers the halt.
+        agent.ctx.on('agent/turn-stopping', ({ agent: stoppingAgent, turn, signal }) => {
+          try {
+            if (stoppingAgent !== agent) return
+            if (syncHandledTurns.get(sessionId) === turn) return
+            // A cancellation already in flight: never continue synchronously.
+            if (signal?.aborted === true) return
+            const decision = analyseStopping(agent)
+            if (decision.action === 'skip') return // the delayed door re-analyses and logs the reason
+            if (decision.action === 'stop') {
+              syncHandledTurns.set(sessionId, turn)
+              log.error('live-sync: NOT kicking %s - %s. This session needs human attention.', sessionId, decision.why)
+              return
+            }
+            sendKick(agent, decision)
+            syncHandledTurns.set(sessionId, turn)
+            log.info('live-sync: kicked session %s (flavor=%s, consecutive=%d)', sessionId, decision.flavor, decision.consecutive)
+          } catch (err) {
+            log.error('live-sync watcher error for %s: %s', agent?.id, err?.stack ?? err)
+          }
+        })
+      }
 
       maybeKick(agent, 'created')
     } catch (err) {
@@ -226,12 +290,14 @@ export default function continueKicker(ctx, config = {}) {
     lastKick.delete(sessionId)
     kickCounts.delete(sessionId)
     scopeSkipped.delete(sessionId)
+    syncHandledTurns.delete(sessionId)
   })
 
   log.info(
-    'continue-kicker active (logToStderr=%s, cooldownMs=%d, liveKickDelayMs=%d, maxConsecutiveKicks=%d, kickOnInterrupted=%s, kickOnMaxTokens=%s, kickOnEmptyCompletion=%s, kickOnError=%s, includeSubagents=%s); kick service v%d provided',
+    'continue-kicker active (logToStderr=%s, cooldownMs=%d, liveKickDelayMs=%d, maxConsecutiveKicks=%d, kickOnInterrupted=%s, kickOnMaxTokens=%s, kickOnEmptyCompletion=%s, kickOnError=%s, includeSubagents=%s, kickSynchronouslyOnTurnEnd=%s); kick service v%d provided',
     settings.logToStderr, settings.cooldownMs, settings.liveKickDelayMs, settings.maxConsecutiveKicks,
     settings.kickOnInterrupted, settings.kickOnMaxTokens, settings.kickOnEmptyCompletion, settings.kickOnError, settings.includeSubagents,
+    settings.kickSynchronouslyOnTurnEnd,
     SERVICE_VERSION,
   )
 }

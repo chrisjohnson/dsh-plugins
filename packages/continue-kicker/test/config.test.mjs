@@ -12,7 +12,18 @@ test('defaults: no config at all resolves to the documented defaults without war
   assert.equal(settings.liveKickDelayMs, 3000)
   assert.equal(settings.kickOnEmptyCompletion, true)
   assert.equal(settings.includeSubagents, false)
+  assert.equal(settings.kickSynchronouslyOnTurnEnd, false)
   assert.equal(settings.logToStderr, false)
+})
+
+test('kickSynchronouslyOnTurnEnd overrides its false default and rejects non-booleans', () => {
+  const { settings, warnings } = resolveSettings({ kickSynchronouslyOnTurnEnd: true })
+  assert.equal(settings.kickSynchronouslyOnTurnEnd, true)
+  assert.deepEqual(warnings, [])
+  const bad = resolveSettings({ kickSynchronouslyOnTurnEnd: 'yes' })
+  assert.equal(bad.settings.kickSynchronouslyOnTurnEnd, false)
+  assert.equal(bad.warnings.length, 1)
+  assert.match(bad.warnings[0], /kickSynchronouslyOnTurnEnd must be true or false/)
 })
 
 test('valid values override; unspecified keys keep their defaults', () => {

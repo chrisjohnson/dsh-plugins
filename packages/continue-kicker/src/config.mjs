@@ -13,6 +13,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   kickOnEmptyCompletion: true,
   kickOnError: false,
   includeSubagents: false,
+  kickSynchronouslyOnTurnEnd: false,
   logToStderr: false,
   emptyCompletionMinReasoningChars: 500,
   interruptedKickText:
@@ -26,7 +27,7 @@ export const DEFAULT_CONFIG = Object.freeze({
 })
 
 const NON_NEGATIVE_INTEGERS = ['cooldownMs', 'liveKickDelayMs', 'maxConsecutiveKicks', 'emptyCompletionMinReasoningChars']
-const BOOLEANS = ['kickOnInterrupted', 'kickOnMaxTokens', 'kickOnEmptyCompletion', 'kickOnError', 'includeSubagents', 'logToStderr']
+const BOOLEANS = ['kickOnInterrupted', 'kickOnMaxTokens', 'kickOnEmptyCompletion', 'kickOnError', 'includeSubagents', 'kickSynchronouslyOnTurnEnd', 'logToStderr']
 const TEXTS = ['interruptedKickText', 'maxTokensKickText', 'emptyCompletionKickText', 'errorKickText']
 
 /**
