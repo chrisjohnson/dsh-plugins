@@ -19,8 +19,8 @@ import { openDatabase } from './db.mjs';
 import { SessionDriver } from './dispatch.mjs';
 import { Engine } from './engine.mjs';
 import { KanbanOrchestrator, TOOL_OUTPUT } from './orchestrator-host.mjs';
-import { MANAGEMENT_TOOL_SPECS, runManagementTool, MESSAGE_MODES, pendingQuestionFacts } from './orchestrator.mjs';
-import { managementActor, managementToolWhen } from './agent-tools.mjs';
+import { MANAGEMENT_TOOL_NAMES, MANAGEMENT_TOOL_SPECS, runManagementTool, MESSAGE_MODES, pendingQuestionFacts } from './orchestrator.mjs';
+import { applyManagementToolVisibility, managementActor, managementToolWhen } from './agent-tools.mjs';
 import { questionIdsFromCallArgs, validateQuestionAnswers } from './questions.mjs';
 import { hashText, loadPrompts, shortHash } from './prompts.mjs';
 import { TICKET_COLUMNS, SPAN_COLUMNS, USAGE_COLUMNS, toCsv, toJsonl, usageRows } from './export.mjs';
@@ -76,6 +76,11 @@ const message = (error) => (error && error.message ? error.message : String(erro
 const fail = (code, text, details = {}) => ({ ok: false, error: { code, message: text, details } });
 
 export default async function kanban(ctx, config = {}) {
+  // `AgentToolRegistry` exists only on dsh >= 0.3.0, and on 0.2.x the `@deepseek-ai/dsh-tools/pipeline`
+  // subpath is not even exported, so a static import (named or namespace) would fail the whole module at
+  // link time on the 0.2.x hosts the declared peer range still admits. A dynamic import that falls back to
+  // an empty namespace means "legacy registration below".
+  const toolPipeline = await import('@deepseek-ai/dsh-tools/pipeline').catch(() => ({}));
   const log = ctx.logger(PLUGIN_NAME);
   const { config: initial, warnings } = resolveConfig(config);
   for (const warning of warnings) log.warn(warning);
@@ -181,10 +186,16 @@ export default async function kanban(ctx, config = {}) {
   //     WIP rules. `runManagementTool` differs from `runOrchestratorTool` only in
   //     ignoring the orchestrator's paused flag: pausing the engine's driver is
   //     not a reason the board must go unread to everyone else.
-  //   - `when` hides all five from a session the board already owns (src/
+  //   - A session the board already owns is never offered the five (src/
   //     agent-tools.mjs) — a planner or build session must not edit or discard
-  //     the card it is working. The orchestrator session itself is unaffected:
-  //     its scoped registration shadows the global one for its own scope.
+  //     the card it is working. On dsh >= 0.3.0 that exclusion is a per-agent
+  //     tool set (`AgentToolRegistry.set`): the tools live in a registry only
+  //     the offered agents are given, decided at `agent/created`, re-decided
+  //     whenever the board writes a session row, and swept over the agents that
+  //     existed before this wiring loaded. On a 0.2.x host inside the declared
+  //     peer range the same decision rides the removed step-time `when` option.
+  //     The orchestrator session itself is unaffected: its scoped registration
+  //     shadows the shared one for its own scope.
   //   - Writes are credited to the calling session (`agent:<id>`), so the
   //     ticket's event log says who did it.
   //
@@ -197,29 +208,62 @@ export default async function kanban(ctx, config = {}) {
       log.error('tools service is missing; the board management tools cannot be registered');
       return;
     }
+    const defineManagementTool = (spec) => defineTool({
+      name: spec.name,
+      description: spec.description,
+      parameters: spec.parameters,
+      output: TOOL_OUTPUT,
+      execute: async (args, exec) => {
+        const orchestrator = orchestratorRef.current;
+        if (orchestrator === null || orchestrator === undefined) {
+          throw new Error('dsh-kanban is not mounted, so the board cannot be read');
+        }
+        return runManagementTool(spec.name, args ?? {}, orchestrator.managementApi(managementActor(exec?.agent)));
+      },
+    });
+    const AgentToolRegistry = toolPipeline.AgentToolRegistry;
+    if (typeof AgentToolRegistry === 'function') {
+      // dsh >= 0.3.0: `register(tool, { when })` is gone; the per-agent tool
+      // set is `AgentToolRegistry` (dsh-tools/pipeline). An agent sees the
+      // five only after being given them, so the default is hidden and every
+      // offer is an explicit decision — the same question the `when` used to
+      // ask per step, asked when the answer can change instead.
+      const registry = new AgentToolRegistry();
+      for (const spec of MANAGEMENT_TOOL_SPECS) {
+        ctx.effect(() => registry.register(defineManagementTool(spec)), `${PLUGIN_NAME}: agent tool ${spec.name}`);
+      }
+      // Included after registration, so a name conflict fails this service at
+      // load rather than shadowing silently (the plan-mode registry's own rule).
+      ctx.effect(() => tools.include(registry), `${PLUGIN_NAME}: agent tool registry`);
+      const apply = (agent) => applyManagementToolVisibility({ registry, store, agent, names: MANAGEMENT_TOOL_NAMES, log });
+      ctx.effect(() => {
+        // Agents that existed before this wiring loaded get no creation event.
+        for (const agent of ctx.get('agents')?.list?.() ?? []) apply(agent);
+        return ctx.on('agent/created', (payload) => {
+          apply(payload?.agent);
+        });
+      }, `${PLUGIN_NAME}: agent tool gating`);
+      // Ownership can be established after `agent/created`: the engine writes
+      // the session row once the role session exists, and a person can attach
+      // a live session from the ticket page. Re-decide on every row write, so
+      // neither path leaves a board session holding its own ticket's tools.
+      ctx.effect(() => store.onSessionAttached((sessionId) => {
+        apply(ctx.get('agents')?.get?.(sessionId));
+      }), `${PLUGIN_NAME}: agent tool ownership watch`);
+      log.info('registered %d board management tools, offered per agent (AgentToolRegistry gating)', MANAGEMENT_TOOL_SPECS.length);
+      return;
+    }
+    // A host older than 0.3.0 (still inside the declared peer range): the
+    // legacy step-time `when` option, exactly the registration this package
+    // shipped before. `managementToolWhen` asks the same decision as above.
     const when = managementToolWhen(store);
     for (const spec of MANAGEMENT_TOOL_SPECS) {
       ctx.effect(
-        () => tools.register(
-          defineTool({
-            name: spec.name,
-            description: spec.description,
-            parameters: spec.parameters,
-            output: TOOL_OUTPUT,
-            execute: async (args, exec) => {
-              const orchestrator = orchestratorRef.current;
-              if (orchestrator === null || orchestrator === undefined) {
-                throw new Error('dsh-kanban is not mounted, so the board cannot be read');
-              }
-              return runManagementTool(spec.name, args ?? {}, orchestrator.managementApi(managementActor(exec?.agent)));
-            },
-          }),
-          { when },
-        ),
+        () => tools.register(defineManagementTool(spec), { when }),
         `${PLUGIN_NAME}: agent tool ${spec.name}`,
       );
     }
-    log.info('registered %d board management tools for every non-board session', MANAGEMENT_TOOL_SPECS.length);
+    log.info('registered %d board management tools for every non-board session (legacy when gating)', MANAGEMENT_TOOL_SPECS.length);
   }, `${PLUGIN_NAME}: agent management tools`);
 
   // ---- config reload (atomic, validated, never half-applied) ---------------

@@ -62,6 +62,41 @@ test('sessions keep their purpose', () => {
   assert.equal(sessions[0].role, 'plan')
 })
 
+test('onSessionAttached watches the one write path that gives a session a row', () => {
+  const { store } = setup()
+  const ticket = store.createTicket({ title: 't' })
+  const seen = []
+  const dispose = store.onSessionAttached((sessionId) => seen.push(sessionId))
+
+  store.attachSession({ ticketId: ticket.id, dshSessionId: 's1', role: 'plan', purpose: 'plan' })
+  assert.deepEqual(seen, ['s1'], 'a new row notifies with the session id')
+  // A re-attach (the reactivate path) updates the row and notifies again: the
+  // gating decision is idempotent, and a stale "already decided" is not tracked.
+  store.attachSession({ ticketId: ticket.id, dshSessionId: 's1', role: 'plan', purpose: 'plan' })
+  assert.deepEqual(seen, ['s1', 's1'])
+  // Detach keeps the row (the gating question is row presence, as the pre-0.3.0
+  // step-time check asked it), so it must not notify.
+  store.detachSession('s1')
+  assert.deepEqual(seen, ['s1', 's1'], 'a detached session keeps its row and its exclusion')
+  // Other writes never notify: the watcher is about ownership, not events.
+  const other = store.createTicket({ title: 'other' })
+  store.updateTicket(other.id, { title: 'renamed' }, { actor: 'human' })
+  assert.deepEqual(seen, ['s1', 's1'])
+
+  dispose()
+  store.attachSession({ ticketId: ticket.id, dshSessionId: 's2', role: 'build', purpose: 'build' })
+  assert.deepEqual(seen, ['s1', 's1'], 'the disposer ends the watch')
+})
+
+test('a throwing session watcher never rolls back the committed write', () => {
+  const { store } = setup()
+  const ticket = store.createTicket({ title: 't' })
+  store.onSessionAttached(() => { throw new Error('watcher is down') })
+  const rowId = store.attachSession({ ticketId: ticket.id, dshSessionId: 's1', role: 'plan', purpose: 'plan' })
+  assert.equal(typeof rowId, 'number')
+  assert.notEqual(store.findSession('s1'), undefined, 'the row is committed regardless')
+})
+
 test('needs-attention parks the ticket in place; a column move lifts the park', () => {
   const { store } = setup()
   const ticket = store.createTicket({ title: 't', acceptance: ['a'] })

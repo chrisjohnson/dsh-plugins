@@ -27,9 +27,11 @@ import {
 } from '../src/orchestrator.mjs'
 import {
   agentSessionId,
+  applyManagementToolVisibility,
   isBoardOwnedSession,
   managementActor,
   managementToolWhen,
+  shouldOfferManagementTools,
 } from '../src/agent-tools.mjs'
 
 // ------------------------------------------------------- the shared five specs --
@@ -214,4 +216,93 @@ test('the when condition hides all five from a board session and shows them to e
   assert.equal(when({ agent: { id: 'kanban-orchestrator' } }), true, 'the orchestrator keeps its own scoped set; the global one is shadowed, not hidden')
   assert.equal(when({}), true, 'no agent in context is not a reason to hide the board')
   assert.equal(when(undefined), true)
+})
+
+// ------------------------------------- the per-agent decision (dsh >= 0.3.0) --
+//
+// 0.3.0 removed the step-time `when` option; the same answer is now pushed into
+// an AgentToolRegistry with `set(agent, names)`. The decision must be the one
+// above — same question, same fail-open rule — or a host on either generation
+// would show a board session a different tool set.
+
+const NAMES = Object.freeze(['kanban_board', 'kanban_ticket', 'kanban_create', 'kanban_edit', 'kanban_discard'])
+
+/** A fake AgentToolRegistry: it records what was set for whom. */
+function fakeRegistry(over = {}) {
+  const sets = []
+  return {
+    sets,
+    registry: {
+      set: (agent, names) => {
+        sets.push({ agent, names: [...names] })
+        if (over.throwFor !== undefined && over.throwFor(agent)) throw new Error(over.message ?? 'cannot add unregistered tool')
+      },
+    },
+  }
+}
+
+test('shouldOfferManagementTools is the when condition, per agent', () => {
+  const store = storeWith(['kanban-build-1'])
+  assert.equal(shouldOfferManagementTools(store, { id: 'kanban-build-1' }), false, 'a build session may not manage its own board')
+  assert.equal(shouldOfferManagementTools(store, { session: { header: { id: 'a-persons-chat' } } }), true)
+  assert.equal(shouldOfferManagementTools(store, { id: 'kanban-orchestrator' }), true, 'the orchestrator belongs to no ticket')
+  assert.equal(shouldOfferManagementTools(store, null), true, 'no agent is not a reason to hide the board')
+  // The fail-open rule, carried over unchanged.
+  const broken = { findSession: () => { throw new Error('SQLITE_MISUSE: database is closed') } }
+  assert.equal(shouldOfferManagementTools(broken, { id: 'session-abc' }), true)
+  const exploding = { get session() { throw new Error('unreachable agent') } }
+  assert.equal(shouldOfferManagementTools(storeWith([]), exploding), true)
+})
+
+test('applyManagementToolVisibility gives an ordinary agent the five and a board session none', () => {
+  const store = storeWith(['kanban-build-1'])
+  const ordinary = { id: 'a-persons-chat' }
+  const owned = { id: 'kanban-build-1' }
+
+  const offered = fakeRegistry()
+  assert.equal(applyManagementToolVisibility({ registry: offered.registry, store, agent: ordinary, names: NAMES }), true)
+  assert.deepEqual(offered.sets, [{ agent: ordinary, names: [...NAMES] }])
+
+  const hidden = fakeRegistry()
+  assert.equal(applyManagementToolVisibility({ registry: hidden.registry, store, agent: owned, names: NAMES }), false)
+  assert.deepEqual(hidden.sets, [{ agent: owned, names: [] }], 'a board session is set to the empty set, not left unset by accident')
+})
+
+test('applyManagementToolVisibility decides nothing for an agent there is none, and never throws', () => {
+  const { registry, sets } = fakeRegistry()
+  assert.equal(applyManagementToolVisibility({ registry, store: storeWith([]), agent: null, names: NAMES }), null)
+  assert.equal(applyManagementToolVisibility({ registry, store: storeWith([]), agent: undefined, names: NAMES }), null)
+  assert.deepEqual(sets, [])
+
+  // A registry that cannot take the set (or is not one) is a wiring problem,
+  // not a runtime one: it says so in the log and changes nothing.
+  assert.equal(applyManagementToolVisibility({ registry: {}, store: storeWith([]), agent: { id: 's' }, names: NAMES }), null)
+  const warnings = []
+  const log = { warn: (...args) => warnings.push(args) }
+  const throwing = fakeRegistry({ throwFor: () => true, message: 'cannot add unregistered tool "kanban_board"' })
+  assert.equal(
+    applyManagementToolVisibility({ registry: throwing.registry, store: storeWith([]), agent: { id: 's' }, names: NAMES, log }),
+    true,
+    'the decision is still reported when the set could not be written',
+  )
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0].join(' '), /cannot add unregistered tool/)
+  // And a log that itself throws is contained too.
+  assert.doesNotThrow(() => applyManagementToolVisibility({
+    registry: throwing.registry,
+    store: storeWith([]),
+    agent: { id: 's' },
+    names: NAMES,
+    log: { warn: () => { throw new Error('logger is down') } },
+  }))
+})
+
+test('a lookup that cannot be made never removes the tools from the new gating either', () => {
+  // The 0.3.0 replacement must keep the pre-0.3.0 contract: an unanswerable
+  // board read offers the tools rather than blanking them.
+  const broken = { findSession: () => { throw new Error('database is closed') } }
+  const { registry, sets } = fakeRegistry()
+  applyManagementToolVisibility({ registry, store: broken, agent: { id: 'session-abc' }, names: NAMES })
+  assert.equal(sets.length, 1)
+  assert.deepEqual(sets[0].names, [...NAMES])
 })
