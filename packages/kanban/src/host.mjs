@@ -10,11 +10,6 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { defineTool } from '@deepseek-ai/dsh-tools';
-// Namespace import on purpose: `AgentToolRegistry` exists only on dsh >= 0.3.0,
-// and a named import of a missing export fails the whole module at link time —
-// which would take the plugin down on the 0.2.x hosts the declared peer range
-// still admits. Absent here means the legacy registration path below.
-import * as toolPipeline from '@deepseek-ai/dsh-tools/pipeline';
 
 import { resolveConfig } from './config.mjs';
 import { applyRoutes, prepareRoutes, staleEffortWarnings } from './routing.mjs';
@@ -81,6 +76,11 @@ const message = (error) => (error && error.message ? error.message : String(erro
 const fail = (code, text, details = {}) => ({ ok: false, error: { code, message: text, details } });
 
 export default async function kanban(ctx, config = {}) {
+  // `AgentToolRegistry` exists only on dsh >= 0.3.0, and on 0.2.x the `@deepseek-ai/dsh-tools/pipeline`
+  // subpath is not even exported, so a static import (named or namespace) would fail the whole module at
+  // link time on the 0.2.x hosts the declared peer range still admits. A dynamic import that falls back to
+  // an empty namespace means "legacy registration below".
+  const toolPipeline = await import('@deepseek-ai/dsh-tools/pipeline').catch(() => ({}));
   const log = ctx.logger(PLUGIN_NAME);
   const { config: initial, warnings } = resolveConfig(config);
   for (const warning of warnings) log.warn(warning);

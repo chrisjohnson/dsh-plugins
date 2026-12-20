@@ -921,10 +921,11 @@ test('the five management tools are offered per agent, hidden from board session
   assert.match(host, /ctx\.inject\(\['tools'\]/)
   // dsh >= 0.3.0 mechanism: the tools live in an AgentToolRegistry the plugin
   // includes, and only offered agents are given the names. The pipeline import
-  // is a namespace import on purpose — a named import of an export that only
-  // exists from 0.3.0 would fail the module at link time on the 0.2.x hosts
-  // the declared peer range still admits.
-  assert.match(host, /import \* as toolPipeline from '@deepseek-ai\/dsh-tools\/pipeline'/)
+  // is a DYNAMIC import with a catch: on the 0.2.x hosts the declared peer range
+  // still admits, the subpath is not exported, and any static import would fail
+  // the module at link time.
+  assert.doesNotMatch(host, /^import .*@deepseek-ai\/dsh-tools\/pipeline/m, 'a static pipeline import breaks 0.2.x hosts')
+  assert.match(host, /await import\('@deepseek-ai\/dsh-tools\/pipeline'\)\.catch\(\(\) => \(\{\}\)\)/)
   assert.match(host, /const AgentToolRegistry = toolPipeline\.AgentToolRegistry/)
   assert.match(host, /typeof AgentToolRegistry === 'function'/)
   assert.match(host, /new AgentToolRegistry\(\)/)
