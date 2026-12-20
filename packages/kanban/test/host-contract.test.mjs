@@ -908,22 +908,40 @@ test('the orchestrator seam files tickets with their settings and credits writes
 
 // ------------------------------------------------------------------- KAN-81 --
 
-test('the five management tools are registered globally, hidden from board sessions', async () => {
+test('the five management tools are offered per agent, hidden from board sessions', async () => {
   const files = await sources()
   const host = files['host.mjs']
   // One shared spec list, not a paraphrase: the guards and refusals an ordinary
   // session meets are the orchestrator's.
-  assert.match(host, /import \{ MANAGEMENT_TOOL_SPECS, runManagementTool[^}]*\} from '\.\/orchestrator\.mjs'/)
+  assert.match(host, /import \{[^}]*MANAGEMENT_TOOL_NAMES[^}]*\} from '\.\/orchestrator\.mjs'/)
+  assert.match(host, /import \{[^}]*MANAGEMENT_TOOL_SPECS[^}]*\} from '\.\/orchestrator\.mjs'/)
   assert.match(host, /for \(const spec of MANAGEMENT_TOOL_SPECS\)/)
   assert.match(host, /runManagementTool\(spec\.name/)
-  // Registered on the tools service for every scope, the same way dsh-model-switch
-  // gives every session switch_model — and disposed with the plugin's effects.
+  // Registered through the tools service, disposed with the plugin's effects.
   assert.match(host, /ctx\.inject\(\['tools'\]/)
-  assert.match(host, /tools\.register\(\s*defineTool\(/)
-  // The exclusion: a session the board owns never sees them, so a build session
-  // cannot edit or discard the ticket it is working.
+  // dsh >= 0.3.0 mechanism: the tools live in an AgentToolRegistry the plugin
+  // includes, and only offered agents are given the names. The pipeline import
+  // is a namespace import on purpose — a named import of an export that only
+  // exists from 0.3.0 would fail the module at link time on the 0.2.x hosts
+  // the declared peer range still admits.
+  assert.match(host, /import \* as toolPipeline from '@deepseek-ai\/dsh-tools\/pipeline'/)
+  assert.match(host, /const AgentToolRegistry = toolPipeline\.AgentToolRegistry/)
+  assert.match(host, /typeof AgentToolRegistry === 'function'/)
+  assert.match(host, /new AgentToolRegistry\(\)/)
+  assert.match(host, /registry\.register\(defineManagementTool\(spec\)\)/)
+  assert.match(host, /tools\.include\(registry\)/, 'the registry must be included so agents inherit what they are given')
+  // The exclusion, decided per agent: an agent/created listener, a sweep of the
+  // agents that existed before the wiring loaded, and a re-decision on every
+  // session-row write (ownership can be established after creation).
+  assert.match(host, /applyManagementToolVisibility\(\{ registry, store, agent, names: MANAGEMENT_TOOL_NAMES, log \}\)/)
+  assert.match(host, /ctx\.on\('agent\/created'/)
+  assert.match(host, /ctx\.get\('agents'\)\?\.list\?\.\(\)/, 'agents that predate the wiring must be swept once')
+  assert.match(host, /store\.onSessionAttached\(/)
+  assert.match(host, /ctx\.get\('agents'\)\?\.get\?\.\(sessionId\)/)
+  // The legacy path, for hosts inside the peer range that predate 0.3.0: the
+  // same decision rides the removed step-time `when` option, verbatim as before.
   assert.match(host, /managementToolWhen\(store\)/)
-  assert.match(host, /\{ when \}/, 'the condition must be passed as a registration option')
+  assert.match(host, /tools\.register\(defineManagementTool\(spec\), \{ when \}\)/)
   // The kill switch, read from the resolved config at composition.
   assert.match(host, /getConfig\(\)\.agentManagementTools === false/)
   // Writes name the calling session, and go through the orchestrator's own seam.
@@ -931,6 +949,22 @@ test('the five management tools are registered globally, hidden from board sessi
   // The decision module stays pure so it is testable on a bare clone.
   assert.equal(/^\s*import[^\n]*@deepseek-ai/m.test(files['agent-tools.mjs']), false, 'agent-tools.mjs must import nothing from the harness')
   assert.equal(/store\.findSession/.test(files['agent-tools.mjs']), true)
+})
+
+test('the store watches session ownership and contains a throwing watcher', async () => {
+  const store = (await sources())['store.mjs']
+  // The one write path that gives a session a row notifies after commit, so a
+  // gating listener never sees a row that was rolled back.
+  assert.match(store, /onSessionAttached\(listener\)/)
+  const attach = store.slice(store.indexOf('attachSession({'), store.indexOf('detachSession('))
+  assert.match(attach, /const rowId = this\.transact\(/)
+  assert.match(attach, /this\.#notifySessionAttached\(dshSessionId\);\s*\n\s*return rowId;/, 'notification must happen after the transaction commits')
+  // Detach keeps the row (the gating question is row presence, as the pre-0.3.0
+  // check asked it), so it must not notify.
+  const detach = store.slice(store.indexOf('detachSession('), store.indexOf('markSessionClosed('))
+  assert.equal(/#notifySessionAttached/.test(detach), false, 'detach must not re-offer the tools')
+  // A watcher that throws never rolls back the committed write.
+  assert.match(store, /#notifySessionAttached\(dshSessionId\) \{[\s\S]*?catch \{/)
 })
 
 // ------------------------------------------------------------------- KAN-94 --
@@ -967,7 +1001,7 @@ test('message is the orchestrator kanban_message path, credited to the caller', 
   assert.match(body, /requireTicket\(String\(p\.id\)\)/)
   assert.match(body, /text is required/)
   assert.match(body, /MESSAGE_MODES\.includes\(mode\)/)
-  assert.match(host, /import \{ MANAGEMENT_TOOL_SPECS, runManagementTool, MESSAGE_MODES[^}]*\} from '\.\/orchestrator\.mjs'/)
+  assert.match(host, /import \{[^}]*MANAGEMENT_TOOL_SPECS[^}]*runManagementTool[^}]*MESSAGE_MODES[^}]*\} from '\.\/orchestrator\.mjs'/)
   assert.match(body, /mode === undefined \|\| p\.mode === null \? 'queue'/, 'the default is queue, like the tool')
   // The delivery decision is the orchestrator's own seam, with the caller as
   // its actor — not a re-implementation of steer/followup in the host.
@@ -1077,7 +1111,7 @@ test('the HTTP board card and ticket detail build pendingQuestion from pendingQu
   const snapshot = files['board-snapshot.mjs']
   // One decision module, imported by both read surfaces — not a paraphrase of it
   // in the wiring, and not a third copy in the client.
-  assert.match(host, /import \{ MANAGEMENT_TOOL_SPECS, runManagementTool, MESSAGE_MODES, pendingQuestionFacts \} from '\.\/orchestrator\.mjs'/)
+  assert.match(host, /import \{[^}]*MANAGEMENT_TOOL_SPECS[^}]*runManagementTool[^}]*MESSAGE_MODES[^}]*pendingQuestionFacts[^}]*\} from '\.\/orchestrator\.mjs'/)
   assert.match(snapshot, /import \{ pendingQuestionFacts \} from '\.\/orchestrator\.mjs'/)
   // The detail: the stored row plus the driver's live wait, beside the booleans
   // that used to be the only account of it.

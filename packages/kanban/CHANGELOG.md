@@ -5,6 +5,32 @@
 
 ## Unreleased
 
+## 0.48.0
+
+### Changed
+
+- **The five ticket-management tools moved to per-agent tool sets: requires
+  dsh >= 0.3.0-rc.4 (tool registration moved to `AgentToolRegistry`).** dsh
+  0.3.0 removed the `tools.register(tool, { when })` option and the step-time
+  `when` conditions this package used to hide the management tools from
+  board-owned sessions. The five specs now live in an `AgentToolRegistry`
+  (`@deepseek-ai/dsh-tools/pipeline`) that the plugin includes, and an agent is
+  only given the tool names once the board says the session may have them:
+  decided at `agent/created`, swept over the agents that existed before the
+  plugin loaded, and re-decided on every `sessions` row write — because
+  ownership can be established after creation (the engine writes the row once
+  the role session exists) or long after it (a person attaches a live session
+  from the ticket page). The store grew `onSessionAttached` for exactly that
+  re-decision.
+  - The visibility contract is unchanged: a session with a row in `sessions`
+    is offered none of the five, every other session all five, the lookup
+    still fails *open* (an unanswerable board read offers the tools rather
+    than blanking them), and writes are still credited `agent:<session id>`.
+  - On a 0.2.x host inside the declared peer range (`AgentToolRegistry` does
+    not exist there), the plugin falls back to the legacy `when` registration
+    it shipped before, so the range stays honest; the log line says which
+    gating is active.
+
 ## 0.47.0
 
 ### Added

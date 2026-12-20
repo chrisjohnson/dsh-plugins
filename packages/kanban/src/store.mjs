@@ -166,6 +166,44 @@ export class KanbanStore {
     this.onEvent = options.onEvent ?? (() => {});
     this.pendingEvents = [];
     this.closed = false;
+    /** Listeners notified with the session id after a `sessions` row is written. */
+    this.sessionAttachedListeners = new Set();
+  }
+
+  /**
+   * Watch for sessions becoming board-owned: every `attachSession` — the one
+   * write path that gives a session a `sessions` row — notifies the listener
+   * with the session id after the transaction commits.
+   *
+   * The host's management-tool gating listens here because ownership can be
+   * established after an agent is created (the engine writes the row once the
+   * role session exists) or long after it (a person attaches a live session
+   * from the ticket page). Detach deliberately does not notify: a detached
+   * session keeps its row, and the gating question is row presence, exactly as
+   * the pre-0.3.0 step-time check asked it.
+   *
+   * A listener that throws is contained: it never rolls back the committed
+   * write, the same rule the event listeners follow.
+   *
+   * @param {(dshSessionId: string) => void} listener
+   * @returns {() => void} the disposer.
+   */
+  onSessionAttached(listener) {
+    if (typeof listener !== 'function') return () => {};
+    this.sessionAttachedListeners.add(listener);
+    return () => {
+      this.sessionAttachedListeners.delete(listener);
+    };
+  }
+
+  #notifySessionAttached(dshSessionId) {
+    for (const listener of this.sessionAttachedListeners) {
+      try {
+        listener(dshSessionId);
+      } catch {
+        // A watcher must never roll back committed state.
+      }
+    }
   }
 
   close() {
@@ -834,7 +872,7 @@ export class KanbanStore {
 
   attachSession({ ticketId = null, dshSessionId, role, purpose = null, preset = null, provider = null, model = null }) {
     if (typeof dshSessionId !== 'string' || dshSessionId === '') throw new StoreError('bad_request', 'dshSessionId is required');
-    return this.transact(() => {
+    const rowId = this.transact(() => {
       const at = nowIso();
       const existing = this.db.prepare('SELECT * FROM sessions WHERE dsh_session_id = ?').get(dshSessionId);
       if (existing !== undefined) {
@@ -850,6 +888,8 @@ export class KanbanStore {
       this.#event(ticketId, 'session_attached', { payload: { sessionId: dshSessionId, role, purpose } });
       return Number(result.lastInsertRowid);
     });
+    this.#notifySessionAttached(dshSessionId);
+    return rowId;
   }
 
   detachSession(dshSessionId) {

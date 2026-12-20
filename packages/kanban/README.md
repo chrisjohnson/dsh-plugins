@@ -830,11 +830,20 @@ implementer, reviewer, approver or build session attached to a ticket — is sho
 none of the five. A worker that could discard its own ticket could end its own
 review, and a worker that could rewrite its brief could rewrite the review it is
 being given; those sessions act on their card through the workflow, not around it.
-The check is one indexed read (`store.findSession`) done as a step-time `when`
-condition, and it fails *open*: if the lookup cannot be made, the tool stays
-available rather than silently blanking the board. The orchestrator session itself
-is unaffected either way — it registers the same five scoped to itself, and a
-scoped registration shadows a global one.
+The check is one indexed read (`store.findSession`), and it fails *open*: if the
+lookup cannot be made, the tool stays available rather than silently blanking the
+board. The orchestrator session itself is unaffected either way — it registers
+the same five scoped to itself, and a scoped registration shadows a shared one.
+
+Since 0.48.0 the check rides the harness's per-agent tool sets: on dsh
+>= 0.3.0-rc.4 the five live in an `AgentToolRegistry` and an agent is only given
+the names when the board says its session may have them — decided at
+`agent/created`, swept over the agents that predate the plugin, and re-decided
+whenever a `sessions` row is written (`store.onSessionAttached`), because a
+session can become board-owned after its agent exists. On a 0.2.x host inside
+the declared peer range the same decision rides the legacy step-time `when`
+option this package used before 0.48.0; the startup log names which gating is
+active.
 
 **Who did it.** A write from an ordinary session is credited to that session, as
 `agent:<session id>`, on the ticket's `created` / `ticket_updated` / `discarded`

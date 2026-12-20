@@ -19,9 +19,15 @@
 // keeps its own scoped registration of the same five specs, which shadows the
 // global one — so it is unaffected either way.
 //
+// Since 0.48.0 the answer is pushed into a per-agent tool set (the harness's
+// `AgentToolRegistry`, whose `set(agent, names)` replaced the removed step-time
+// `when` option in dsh 0.3.0); the old `when` closure is kept for hosts inside
+// the declared peer range that predate it. Both ask the same question through
+// the same decision, so a host on either generation sees the same visibility.
+//
 // Pure on purpose, like the rest of the decision modules: no @deepseek-ai/*
 // import, so every branch here is testable on a bare clone. The Cordis wiring in
-// src/host.mjs hands in the store and the harness's own activation context.
+// src/host.mjs hands in the store, the registry and the agents.
 
 /**
  * The session id of a harness Agent, however the caller's object is shaped.
@@ -73,8 +79,69 @@ export function isBoardOwnedSession(store, sessionId) {
 }
 
 /**
+ * Whether one agent is offered the board's management tools.
+ *
+ * This is the decision the removed step-time `when` condition used to make,
+ * per agent instead of per step: an agent the board owns (a session with a row
+ * in `sessions`) is not offered them; every other agent is. The fail-open rule
+ * of `isBoardOwnedSession` carries over unchanged — an unanswerable question
+ * never removes the tool, because removing it is the only harm this can do by
+ * accident.
+ *
+ * @param {object} store - the KanbanStore.
+ * @param {object|null|undefined} agent - the harness Agent (or a thin `{id}` view).
+ * @returns {boolean}
+ */
+export function shouldOfferManagementTools(store, agent) {
+  try {
+    // No agent means the caller is not a scoped agent view; there is no ticket
+    // for it to interfere with, so the tool stays available.
+    if (agent === null || agent === undefined) return true;
+    return isBoardOwnedSession(store, agentSessionId(agent)) === false;
+  } catch {
+    // Same rule as above, one level out: an unanswerable question never removes
+    // the tool, because removing it is the only harm this can do by accident.
+    return true;
+  }
+}
+
+/**
+ * Decide for one agent and push the answer into an `AgentToolRegistry`
+ * (`registry.set(agent, names)` — the 0.3.0 replacement for `when`).
+ *
+ * An agent with nothing to key on is left alone (there is no per-agent set to
+ * write); a registry that cannot take the set says so in the log and changes
+ * nothing, never throws: this runs from `agent/created` listeners and store
+ * observers, where a throw would surface somewhere the caller cannot contain.
+ *
+ * @param {object} input
+ * @param {{set?: (agent: object, names: readonly string[]) => void}} input.registry - the AgentToolRegistry (or a fake).
+ * @param {object} input.store - the KanbanStore.
+ * @param {object|null|undefined} input.agent - the agent to decide for.
+ * @param {readonly string[]} input.names - the management tool names.
+ * @param {{warn?: (format: string, ...args: unknown[]) => void}} [input.log]
+ * @returns {boolean|null} what was offered, or null when nothing was decided.
+ */
+export function applyManagementToolVisibility({ registry, store, agent, names, log }) {
+  if (agent === null || agent === undefined) return null;
+  if (typeof registry?.set !== 'function') return null;
+  const offered = shouldOfferManagementTools(store, agent);
+  try {
+    registry.set(agent, offered ? names : []);
+  } catch (error) {
+    try {
+      log?.warn?.('kanban: management-tool gating could not be applied to one agent: %s', String(error?.message ?? error));
+    } catch {
+      // The log is best-effort; the gating decision is not.
+    }
+  }
+  return offered;
+}
+
+/**
  * The `when` condition for one globally-registered management tool
- * (`tools.register(definition, { when })`).
+ * (`tools.register(definition, { when })`) — the pre-0.3.0 registration, kept
+ * for hosts inside the declared peer range that predate `AgentToolRegistry`.
  *
  * It is called with the step's activation context, so it answers "may *this*
  * agent see this tool this step", once per tool per step — cheap, because the
@@ -84,19 +151,7 @@ export function isBoardOwnedSession(store, sessionId) {
  * @returns {(context: {agent?: object}) => boolean}
  */
 export function managementToolWhen(store) {
-  return (context) => {
-    try {
-      const agent = context?.agent;
-      // No agent in context means the caller is not a scoped agent view; there is
-      // no ticket for it to interfere with, so the tool stays available.
-      if (agent === null || agent === undefined) return true;
-      return isBoardOwnedSession(store, agentSessionId(agent)) === false;
-    } catch {
-      // Same rule as above, one level out: an unanswerable question never removes
-      // the tool, because removing it is the only harm this can do by accident.
-      return true;
-    }
-  };
+  return (context) => shouldOfferManagementTools(store, context?.agent);
 }
 
 /**
