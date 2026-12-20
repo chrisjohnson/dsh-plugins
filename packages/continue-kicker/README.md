@@ -49,6 +49,7 @@ Set these on the plugin's row in your own profile patch (`config:` block). **A t
 | `kickOnEmptyCompletion` | `true` | Kick reasoning-only completed turns. |
 | `kickOnError` | `false` | Kick turns that ended with `reason.kind: 'error'`. Off by default because blindly retrying a failing backend can loop; the runaway guard and cooldown bound it. You would want it for unattended work on a backend that drops now and then (a gateway restart, a network blip): the session resumes by itself once the backend is back instead of sitting dead until someone notices. |
 | `includeSubagents` | `false` | Also kick delegated child sessions (`origin: subagent` or `delegationDepth > 0`). Off by default: auto-kicking a child fights the parent's own delegation and retry flow. |
+| `kickSynchronouslyOnTurnEnd` | `false` | Kick at the turn's stop boundary instead of `liveKickDelayMs` after the turn end, for the unambiguous halts (see [Kicking at the stop boundary](#kicking-at-the-stop-boundary-kicksynchronouslyonturnend)). For clients that hold one prompt open across turns. |
 | `logToStderr` | `false` | Write this plugin's log lines to stderr (see Logging). Needed to see them at all on dsh 0.2.0-rc.2. |
 | `emptyCompletionMinReasoningChars` | `500` | Reasoning length below which a content-empty completed turn is left alone. |
 | `interruptedKickText` | built in | Text sent for an interrupted turn. |
@@ -88,6 +89,23 @@ From `TurnEndReasonMap` in `@deepseek-ai/dsh-session`:
 | `aborted` | cancelled on purpose (`user`, `parent`, `hook`, `disposed`, `legacy`) | never |
 | `blocked` | a step was rejected before running | never |
 | `forked` | fork-seed marker, never emitted live | never |
+
+## Kicking at the stop boundary (`kickSynchronouslyOnTurnEnd`)
+
+A client that drives a session over a protocol which holds one open request per prompt — the ACP bridge (`dsh --profile acp`) is the example that motivated this — settles that request the moment the agent goes idle. The delayed kick (`liveKickDelayMs`) is scheduled after the turn end, so the agent is already idle by the time it fires: the prompt resolves with `max_tokens`, and the continuation's output arrives afterwards as unsolicited updates for a session with no open prompt. A client that only reads updates inside its prompt misses the continuation entirely.
+
+With `kickSynchronouslyOnTurnEnd: true`, the plugin additionally listens for `agent/turn-stopping` — the typed event the driver dispatches at the moment a turn is about to close, and **then re-reads its inbox**. A follow-up committed by a listener there is claimed by the driver itself: the next turn opens inside the same activity, the agent never goes idle in between, and the continuation is part of the same prompt, whose final stop reason is the continuation's. (This cannot be done from a `session/event` handler: the session store refuses an append while another append is being published, and `followup` appends. The stop boundary is the earliest point where a kick is both synchronous and durable.)
+
+What it covers, and what it deliberately does not:
+
+- It kicks only the unambiguous halts: a `max-tokens` finish (read from the terminal finish chunk already durable in the last assistant message) and a reasoning-only empty completion. `error` and `aborted` turn ends never reach `agent/turn-stopping` — the driver throws past it — so they keep the delayed path, and a user abort is therefore never continued synchronously, by construction.
+- Every guard still applies: the `kickOn*` switches, the subagent scope, `maxConsecutiveKicks`, and `cooldownMs`. The cooldown is what bounds a chain of synchronous kicks, so unattended runs that expect several kicks in a row need a short `cooldownMs` (for example `0`) to benefit; with the default 60 s the first kick still keeps its prompt open, and the delayed door handles the rest.
+- When the synchronous door kicks (or the runaway guard stops), the matching turn end is marked handled: the delayed watcher does not re-analyse or re-log the same halt. A `skip` decision there is silent — the delayed door re-analyses and logs the reason as before.
+- It is fail-open: any error in the door is logged and swallowed; the halt then falls back to the delayed path exactly as if the feature were off.
+
+The log line for this door is `live-sync:` instead of `live:`.
+
+This makes the prompt stay open in practice, not by protocol: a client is still free to settle early, and the deterministic fix belongs on the bridge side (settle only when the agent's inbox is empty, so a pending follow-up keeps the prompt open by contract). This plugin just puts the kick where the bridge's settlement cannot miss it.
 
 ## The runaway guard
 
