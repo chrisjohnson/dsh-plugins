@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { ConfigError, deriveInstance, isEnabled, queueFor, resolveConfig } from '../src/config.mjs';
+import { ConfigError, deriveInstance, gates, isEnabled, queueFor, resolveConfig, resolveInstance } from '../src/config.mjs';
 
 test('defaults: enabled, loopback endpoints, no queue mappings', () => {
   const { config, warnings } = resolveConfig({}, {});
@@ -12,13 +12,13 @@ test('defaults: enabled, loopback endpoints, no queue mappings', () => {
   assert.deepEqual(warnings, []);
 });
 
-test('queue mappings validate: provider + queue required, duplicates rejected', () => {
+test('queue mappings validate: provider required, queue optional, duplicates rejected', () => {
   const { config } = resolveConfig({ queues: [{ provider: 'local-ai-machine (apu)', queue: 'strix-apu' }] }, {});
   assert.equal(queueFor(config, 'local-ai-machine (apu)'), 'strix-apu');
   assert.equal(queueFor(config, 'other'), null);
-  assert.throws(() => resolveConfig({ queues: [{ provider: 'a' }] }, {}), ConfigError);
   assert.throws(() => resolveConfig({ queues: [{ provider: 'a', queue: 'q' }, { provider: 'a', queue: 'r' }] }, {}), ConfigError);
   assert.throws(() => resolveConfig({ queues: [{ provider: 'a', queue: 'q', bogus: 1 }] }, {}), ConfigError);
+  assert.throws(() => resolveConfig({ queues: [{ provider: 'a', queue: '' }] }, {}), ConfigError);
 });
 
 test('non-loopback tcp is refused', () => {
@@ -81,4 +81,35 @@ test('TAN_HTTP overrides the config, and a bad TAN_HTTP refuses the boot', async
   const { resolveConfig } = await import('../src/config.mjs');
   assert.equal(resolveConfig({}, { TAN_HTTP: 'http://tan.internal:4100' }).config.http, 'http://tan.internal:4100');
   assert.throws(() => resolveConfig({}, { TAN_HTTP: 'nope' }), /TAN_HTTP/);
+});
+
+// A routed model alias (the daemon resolves it to a candidate before admission, so
+// no queue can be named for it here) still has to be gated, or the admission proxy
+// hard-queues the call under its own identity and the card reads `proxy · <model>`.
+test('a queue entry may name no queue: gated, the daemon decides', () => {
+  const { config } = resolveConfig({ queues: [{ provider: 'rhystic-study', queue: 'rhystic-study' }, { provider: 'router' }] }, {});
+  assert.deepEqual(config.queues, [{ provider: 'rhystic-study', queue: 'rhystic-study' }, { provider: 'router' }]);
+  assert.equal(gates(config, 'router'), true);
+  assert.equal(queueFor(config, 'router'), null);
+  assert.equal(gates(config, 'cloud'), false);
+  assert.equal(queueFor(config, 'cloud'), null);
+});
+
+test('instance: the config wins, then TAN_INSTANCE, then the DSH_HOME derivation', () => {
+  assert.equal(resolveInstance({ instance: 'acp' }, {}), 'acp');
+  assert.equal(resolveInstance({ instance: '  acp  ' }, {}), 'acp');
+  assert.equal(resolveInstance({}, { TAN_INSTANCE: 'lab-x' }), 'lab-x');
+  assert.equal(resolveInstance({ instance: 'acp' }, { TAN_INSTANCE: 'ignored' }), 'acp');
+  assert.equal(resolveInstance({}, { DSH_HOME: '/srv/dsh-lab/try1/.dsh' }), 'lab-try1');
+  assert.equal(resolveInstance({}, { DSH_HOME: '/home/dsh/.dsh' }), 'web');
+  assert.equal(resolveInstance({}, {}), 'web');
+});
+
+test('instance validates: a plain token, because it is the identity the proxy matches', () => {
+  assert.throws(() => resolveConfig({ instance: 'two words' }, {}), ConfigError);
+  assert.throws(() => resolveConfig({ instance: 'a/b' }, {}), ConfigError);
+  assert.throws(() => resolveConfig({ instance: `${'x'.repeat(41)}` }, {}), ConfigError);
+  assert.throws(() => resolveConfig({ instance: 7 }, {}), ConfigError);
+  assert.equal(resolveConfig({ instance: '' }, {}).config.instance, '');
+  assert.equal(resolveConfig({ instance: 'acp' }, {}).config.instance, 'acp');
 });

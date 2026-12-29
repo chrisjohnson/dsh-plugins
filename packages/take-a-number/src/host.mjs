@@ -9,8 +9,9 @@
 import { Service } from '@deepseek-ai/cordis';
 import { TanClient, TanHttpClient, withLease } from 'take-a-number/client';
 
-import { ConfigError, deriveInstance, isEnabled, queueFor, resolveConfig } from './config.mjs';
+import { ConfigError, gates, isEnabled, queueFor, resolveConfig, resolveInstance } from './config.mjs';
 import { gatedStream } from './gate.mjs';
+import { cleanLabel, sessionLabel } from './label.mjs';
 import { buildClient, httpStatus, pollEvents } from './transport.mjs';
 
 const PLUGIN_NAME = 'dsh-take-a-number';
@@ -18,6 +19,13 @@ const API_BASE = '/api/takeANumber';
 const STREAM_ENDPOINT = 'stream';
 const ENDPOINTS = ['snapshot', 'cancelWaiter', 'config'];
 const META_MAX_AGE_MS = 10000;
+// A session's label is the first thing its human typed, so it settles soon after
+// the first turn and then does not change; a rename or a late title provider is
+// picked up on the next expiry. A session with nothing to say yet is retried
+// sooner, because the first prompt usually lands a moment after the first call.
+const LABEL_TTL_MS = 30000;
+const LABEL_MISS_TTL_MS = 5000;
+const LABEL_CACHE_MAX = 256;
 
 export default class TakeANumber extends Service {
   constructor(ctx, config = {}) {
@@ -28,6 +36,7 @@ export default class TakeANumber extends Service {
     this.config = resolved;
     this.client = null;
     this.sessionMeta = new Map();
+    this.labelCache = new Map();
     this.metaError = null;
     this.metaUpdatedAt = null;
     this.metaInFlight = false;
@@ -44,7 +53,8 @@ export default class TakeANumber extends Service {
   async start() {
     if (this.started) return;
     this.started = true;
-    const { client, transport } = buildClient(this.config, deriveInstance(process.env), { TanClient, TanHttpClient });
+    const instance = resolveInstance(this.config, process.env);
+    const { client, transport } = buildClient(this.config, instance, { TanClient, TanHttpClient });
     this.client = client;
     this.transport = transport;
     // TanHttpClient has no status() or events() (the socket client's): the panel reads GET /api/status and polls it.
@@ -61,6 +71,7 @@ export default class TakeANumber extends Service {
       (options, next) => gatedStream(
         {
           enabled: this.#gatingEnabled(),
+          gated: gates(this.config, options.provider),
           queueId: queueFor(this.config, options.provider),
           client: this.client,
           withLease,
@@ -73,7 +84,7 @@ export default class TakeANumber extends Service {
     );
     this.#installRoutes();
     await this.refreshSessionMeta();
-    this.log.info('applied: instance=%s queues=%s', deriveInstance(process.env), JSON.stringify(this.config.queues));
+    this.log.info('applied: instance=%s queues=%s', instance, JSON.stringify(this.config.queues));
   }
 
   #gatingEnabled() {
@@ -123,7 +134,7 @@ export default class TakeANumber extends Service {
     }
     const next = new Map();
     for (const item of items) {
-      next.set(item.sessionId, { title: item.projections?.values?.title ?? null });
+      next.set(item.sessionId, { title: item.projections?.values?.title ?? null, source: item.projections?.values?.titleSource ?? null });
     }
     this.sessionMeta = next;
     this.metaError = null;
@@ -132,20 +143,63 @@ export default class TakeANumber extends Service {
 
   /** Session title + current turn for the acquire metadata. */
   describe(sessionId) {
-    if (typeof sessionId !== 'string' || sessionId === '') return { sessionTitle: null, turn: null };
+    if (typeof sessionId !== 'string' || sessionId === '') return { sessionTitle: null, turn: null, purpose: null };
     let title = this.sessionMeta.get(sessionId)?.title ?? null;
+    let source = this.sessionMeta.get(sessionId)?.source ?? null;
     let turn = null;
+    let purpose = null;
+    let live = null;
     try {
-      const live = this.ctx.get('sessions')?.get?.(sessionId);
+      live = this.ctx.get('sessions')?.get?.(sessionId) ?? null;
       if (live !== undefined && live !== null) {
-        title = this.ctx.get('sessionTitle')?.get?.(live)?.title ?? title;
+        const snapshot = this.ctx.get('sessionTitle')?.get?.(live);
+        if (typeof snapshot?.title === 'string' && snapshot.title !== '') {
+          title = snapshot.title;
+          source = snapshot.source?.kind ?? source;
+        }
+        // dsh gives `llm/stream` no purpose, so the session is the only thing that
+        // can say "this call is a subagent working for someone else".
+        const header = live.header ?? null;
+        if (header?.origin === 'subagent' || (Number.isInteger(header?.delegationDepth) && header.delegationDepth > 0)) {
+          purpose = 'subagent';
+        }
       }
       const boundary = this.ctx.get('sessionProjections')?.stateOf?.(live ?? null, 'turnBoundary');
       if (typeof boundary?.lastTurn === 'number' && boundary.lastTurn >= 1) turn = boundary.lastTurn;
     } catch {
       // best effort
     }
-    return { sessionTitle: title, turn };
+    return { sessionTitle: this.#labelFor(sessionId, live, title, source), turn, purpose };
+  }
+
+  /**
+   * The card label, cached per session: reading the session log is the only
+   * expensive part and it runs on the model-call path.
+   */
+  #labelFor(sessionId, live, title, source) {
+    const now = Date.now();
+    const cached = this.labelCache.get(sessionId);
+    const ttl = cached?.label === null || cached?.label === undefined ? LABEL_MISS_TTL_MS : LABEL_TTL_MS;
+    if (cached !== undefined && now - cached.at < ttl) return cached.label;
+    let events = null;
+    if (live !== null && live !== undefined && typeof live.snapshotEvents === 'function') {
+      try {
+        events = live.snapshotEvents();
+      } catch {
+        events = null;
+      }
+    }
+    let label = null;
+    try {
+      label = sessionLabel({ title, source, events });
+    } catch {
+      label = cleanLabel(title);
+    }
+    if (this.labelCache.size >= LABEL_CACHE_MAX) {
+      for (const [key, entry] of this.labelCache) if (now - entry.at > LABEL_TTL_MS) this.labelCache.delete(key);
+    }
+    this.labelCache.set(sessionId, { label, at: now });
+    return label;
   }
 
   // -------------------------------------------------------------------- panel
@@ -294,5 +348,6 @@ export default class TakeANumber extends Service {
   }
 }
 
-export { ConfigError, queueFor, deriveInstance } from './config.mjs';
+export { ConfigError, gates, queueFor, deriveInstance, resolveInstance } from './config.mjs';
 export { KIND_MAP, kindFor, composeDescription } from './gate.mjs';
+export { cleanLabel, labelFromText, labelFromEvents, sessionLabel } from './label.mjs';

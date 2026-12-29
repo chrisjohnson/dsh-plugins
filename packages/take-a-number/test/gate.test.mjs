@@ -122,3 +122,25 @@ test('KIND_MAP covers the documented kinds', () => {
     assert.ok(Object.values(KIND_MAP).includes(kind), `kind ${kind} reachable`);
   }
 });
+
+test('gatedStream: an entry that names no queue still gates (a routed model alias)', async () => {
+  const withLease = fakeWithLease();
+  const next = async function* () { yield 'a'; };
+  // queueId is null because the config entry carries no queue; `gated` is what decides.
+  const gate = { enabled: true, gated: true, queueId: null, client: 'c', withLease };
+  assert.deepEqual(await collect(gatedStream(gate, { provider: 'router', model: 'smart-router' }, next)), ['a']);
+  assert.equal(withLease.calls.length, 1);
+  assert.equal(withLease.calls[0].fields.model, 'smart-router');
+  // The legacy shape (only queueId) keeps its meaning: a named queue gates, null does not.
+  assert.equal(withLease.calls.length, 1);
+  await collect(gatedStream({ enabled: true, queueId: null, client: 'c', withLease }, { provider: 'cloud' }, next));
+  assert.equal(withLease.calls.length, 1);
+});
+
+test('acquireFields: the session can say what dsh does not — a subagent call', () => {
+  const fields = acquireFields({ provider: 'p', sessionId: 's' }, { purpose: 'subagent', sessionTitle: 'Run the tests', turn: 4 });
+  assert.equal(fields.kind, 'subagent');
+  assert.match(fields.description, /subagent · turn 4 · “Run the tests”/);
+  // An explicit purpose on the call still wins over what the session suggests.
+  assert.equal(acquireFields({ provider: 'p', purpose: 'compaction' }, { purpose: 'subagent' }).kind, 'compaction');
+});
