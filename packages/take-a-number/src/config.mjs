@@ -26,10 +26,22 @@ export const DEFAULT_CONFIG = {
    * the queue itself. Empty = the panel shows a plain link fallback.
    */
   dashboardUrl: '',
+  /**
+   * This instance's name in the daemon's identity `dsh/<instance>#<pid>@<host>`,
+   * overriding what `deriveInstance` reads off `DSH_HOME`. It must equal the
+   * `x-tan-client` header of the provider routes: the admission proxy claims a
+   * held lease by that name, and a header naming anything else misses the lease
+   * and queues the call a second time under the proxy's own identity.
+   */
+  instance: '',
 };
 
 const TOP_LEVEL = new Set(Object.keys(DEFAULT_CONFIG));
 const QUEUE_KEYS = new Set(['provider', 'queue']);
+
+// An instance name goes into the daemon's identity string and into the proxy's
+// lease lookup, so it stays a plain token: no `#`, `@`, `/` or whitespace.
+const INSTANCE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
 
 export class ConfigError extends Error {
   constructor(message, path) {
@@ -81,6 +93,11 @@ export function resolveConfig(input = {}, env = process.env) {
   if (config.dashboardUrl !== '' && !/^https?:\/\/\S+$/.test(config.dashboardUrl)) {
     throw new ConfigError('must be an http(s) URL', 'dashboardUrl');
   }
+  if (typeof config.instance !== 'string') throw new ConfigError('must be a string', 'instance');
+  config.instance = config.instance.trim();
+  if (config.instance !== '' && !INSTANCE_PATTERN.test(config.instance)) {
+    throw new ConfigError('must be a single token of letters, digits, ".", "_" or "-" (it is the identity name the admission proxy matches)', 'instance');
+  }
 
   const seen = new Set();
   config.queues = config.queues.map((entry, index) => {
@@ -90,10 +107,14 @@ export function resolveConfig(input = {}, env = process.env) {
       if (!QUEUE_KEYS.has(key)) throw new ConfigError(`unknown key "${key}"`, at);
     }
     if (!isNonEmptyString(entry.provider)) throw new ConfigError('provider must be a non-empty string', at);
-    if (!isNonEmptyString(entry.queue)) throw new ConfigError('queue must be a non-empty string', at);
+    // `queue` is optional: an entry that names only a provider gates it and lets
+    // the daemon pick the queue, which is what a routed model alias needs (the
+    // daemon resolves the alias to a candidate before admission, so the queue is
+    // the candidate's, not something this file can know).
+    if (entry.queue !== undefined && !isNonEmptyString(entry.queue)) throw new ConfigError('queue must be a non-empty string', at);
     if (seen.has(entry.provider)) throw new ConfigError(`duplicate provider "${entry.provider}"`, at);
     seen.add(entry.provider);
-    return { provider: entry.provider, queue: entry.queue };
+    return entry.queue === undefined ? { provider: entry.provider } : { provider: entry.provider, queue: entry.queue };
   });
 
   // Environment overrides, then the deployment config (already merged in).
@@ -114,6 +135,15 @@ export function queueFor(config, provider) {
 }
 
 /**
+ * Whether one provider route is gated at all. Distinct from `queueFor`: a route
+ * can be gated with no queue named here, because the daemon decides the queue of
+ * a routed alias from the model it resolves to.
+ */
+export function gates(config, provider) {
+  return config.queues.some((item) => item.provider === provider);
+}
+
+/**
  * When false the whole mechanism is inert. This exists so the plugin can be
  * mounted and inspected before it is allowed to gate production traffic.
  */
@@ -131,4 +161,19 @@ export function deriveInstance(env = process.env) {
   const match = /\/dsh-lab\/([^/]+)\//.exec(home);
   if (match) return `lab-${match[1]}`;
   return 'web';
+}
+
+/**
+ * The name this process registers with the daemon: the `instance` config, else
+ * `TAN_INSTANCE`, else what `deriveInstance` reads off `DSH_HOME`. A profile that
+ * is not the web one (the ACP profile T3 Code drives, for example) has to say so
+ * here — deriving from `DSH_HOME` alone calls every instance `web`, and the
+ * daemon's cards then cannot tell two harnesses apart.
+ */
+export function resolveInstance(config = {}, env = process.env) {
+  const fromConfig = typeof config.instance === 'string' ? config.instance.trim() : '';
+  if (fromConfig !== '') return fromConfig;
+  const fromEnv = typeof env.TAN_INSTANCE === 'string' ? env.TAN_INSTANCE.trim() : '';
+  if (fromEnv !== '') return fromEnv;
+  return deriveInstance(env);
 }

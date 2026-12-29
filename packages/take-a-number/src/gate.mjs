@@ -49,11 +49,13 @@ export function composeDescription({ kind, turn, title }) {
  * Build the acquire fields for one model call.
  *
  * @param {{provider:string, model?:string, sessionId?:string, purpose?:string}} options
- * @param {{sessionTitle?:string|null, turn?:number|null}} meta session metadata
+ * @param {{sessionTitle?:string|null, turn?:number|null, purpose?:string|null}} meta session metadata
  * @returns {{model?:string, provider?:string, kind:string, description:string, session?:string, sessionTitle?:string, turn?:number}}
  */
 export function acquireFields(options, meta = {}) {
-  const kind = kindFor(options);
+  // dsh passes no `purpose` on `llm/stream`, so the session is what tells a
+  // subagent's calls from the user's own turn.
+  const kind = kindFor({ ...options, purpose: options.purpose ?? meta.purpose });
   const fields = {
     provider: typeof options.provider === 'string' ? options.provider : undefined,
     kind,
@@ -71,21 +73,26 @@ export function acquireFields(options, meta = {}) {
  *
  * @param {object} gate
  * @param {boolean} gate.enabled  false → inert pass-through
- * @param {string|null} gate.queueId  the mapped queue, or null → pass-through
+ * @param {boolean} [gate.gated]  false → this provider is not queued, pass-through.
+ *   Defaults to "the config named a queue for it", so a caller that only knows
+ *   `queueId` keeps its old behavior.
+ * @param {string|null} [gate.queueId] the queue named in the config (null when the
+ *   entry gates without one, which a routed model alias needs)
  * @param {object} gate.client  the TanClient
  * @param {(tan:object, fields:object, fn:Function, opts:object) => Promise<unknown>} gate.withLease
  *   injected so this module stays import-free (tests run without an install)
- * @param {() => {sessionTitle?:string|null, turn?:number|null}} [gate.describe]
+ * @param {() => {sessionTitle?:string|null, turn?:number|null, purpose?:string|null}} [gate.describe]
  * @param {{provider:string, model?:string, sessionId?:string, purpose?:string, signal?:AbortSignal}} options
  * @param {() => AsyncIterable<unknown>} next
  * @returns {AsyncIterable<unknown>}
  */
 export async function* gatedStream(gate, options, next) {
-  if (!gate.enabled || gate.queueId === null) {
+  const gated = gate.gated !== undefined ? gate.gated === true : typeof gate.queueId === 'string' && gate.queueId !== '';
+  if (!gate.enabled || !gated) {
     yield* next();
     return;
   }
-  let meta = { sessionTitle: null, turn: null };
+  let meta = { sessionTitle: null, turn: null, purpose: null };
   if (typeof gate.describe === 'function') {
     try {
       meta = gate.describe(options.sessionId) ?? meta;

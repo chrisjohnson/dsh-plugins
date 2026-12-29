@@ -14,7 +14,7 @@ standalone dashboard live in [`chrisjohnson/take-a-number`](https://github.com/c
 ## Install
 
 ```sh
-dsh plugin --profile web add "git+https://github.com/chrisjohnson/dsh-plugins.git#dsh-take-a-number-v0.2.1&path:/packages/take-a-number"
+dsh plugin --profile web add "git+https://github.com/chrisjohnson/dsh-plugins.git#dsh-take-a-number-v0.3.0&path:/packages/take-a-number"
 ```
 
 ## Configuration
@@ -28,8 +28,9 @@ The bundle layer ships an empty `config:` block; the plugin resolves
 | `sock`     | `TAN_SOCK`  | `/run/take-a-number/tan.sock` | UDS path of the take-a-number daemon.                          |
 | `tcp`      | `TAN_TCP`   | `127.0.0.1:4100`              | TCP fallback; must be loopback.                                |
 | `http`     | `TAN_HTTP`  | `""`                          | Base URL of the daemon's **HTTP lease API**. When set, `sock` and `tcp` are not used and the plugin queues over the network (a pod, another host). A bearer token, if the daemon requires one, is `TAN_AUTH_TOKEN`. Empty keeps the socket client. |
-| `queues`   | —           | `[]`                          | `[{provider, queue}]` — which daemon queue a provider route uses. |
+| `queues`   | —           | `[]`                          | `[{provider, queue?}]` — which provider routes are gated, and which daemon queue a gated route uses. An entry with no `queue` is gated with the daemon choosing the queue (a routed model alias). |
 | `dashboardUrl` | —       | `""`                          | Public URL of the daemon's **standard dashboard**. The Activity page iframes it instead of re-rendering the queue. Must be an `http(s)` URL; empty (the default) leaves the page with a notice naming this key instead of a dashboard. |
+| `instance` | `TAN_INSTANCE` | derived from `DSH_HOME` | This process's name in the daemon identity `dsh/<instance>#<pid>@<host>`: `web` for the production profile, `lab-<name>` under a `dsh-lab` root, anything else only if you say so. **It must equal the `x-tan-client` header of the provider routes** — the admission proxy claims a held lease by that name, and a header naming anything else queues the same call twice. |
 
 Example (the local-ai-machine deployment):
 
@@ -46,6 +47,21 @@ Example (the local-ai-machine deployment):
 A provider with no `queues` entry is **not gated** — its calls pass through, exactly like
 an unmapped model on the daemon. Queue limits and the queue→GPU mapping live in the
 daemon's own config (`/etc/take-a-number/config.json`), not here.
+
+A provider whose model is a **routed alias** — the daemon resolves `smart-router` to one
+of its candidates at admission time, so no queue can be named for it in advance — is
+gated by an entry that names no queue:
+
+```yaml
+    queues:
+      - provider: rhystic-study
+        queue: rhystic-study
+      - provider: router        # the smart-router alias: the daemon picks the queue
+```
+
+Leaving such a provider out is the usual misconfiguration. Its calls still reach the
+queue, but only through the admission proxy, which has to hard-queue them under the
+proxy's own identity: the cards read `proxy · <model>` with nothing human in them.
 
 ## Kind mapping
 
@@ -72,13 +88,24 @@ deliberate universal default for the box this plugin was built for; override wit
   order. The lease is released when the stream ends, fails, or is aborted; aborting while
   queued cancels the waiter.
 - **Identity** — the daemon sees this instance as `dsh/<instance>#<pid>@<host>`, where
-  `instance` is `web` for the production profile and `lab-<name>` for a lab (derived from
-  `DSH_HOME` under a `dsh-lab/<name>` root). Connection lifetime = identity lifetime: a
+  `instance` comes from the `instance` config, else `TAN_INSTANCE`, else `DSH_HOME`
+  (`web`, or `lab-<name>` under a `dsh-lab/<name>` root). A profile that is not the web
+  one — the ACP profile an editor drives, say — has to name itself here, or two
+  harnesses answer to one name on the board. Connection lifetime = identity lifetime: a
   crashed dsh frees its leases instantly.
 - **Metadata** — each acquire carries `kind` (from `options.purpose` when dsh provides
-  one; `call` today), a composed `description` (`interactive-chat · turn 7 · "Fix the
-  deploy script"`), `session`, `sessionTitle`, and `turn`, so the dashboard and audit
-  answer "what is that?" without a second lookup.
+  one; else what the session says — a subagent's calls are `subagent`, everything else
+  `call`), a composed `description` (`interactive-chat · turn 7 · "Fix the deploy
+  script"`), `session`, `sessionTitle`, and `turn`, so the dashboard and audit answer
+  "what is that?" without a second lookup.
+- **Card label** — `sessionTitle` is what a person would call this session. dsh's own
+  title is used when it is one (a rename, or a title provider's). When it is only dsh's
+  first-message fallback — a profile with no title provider, or a harness that wraps its
+  scaffolding into the first human message, so the fallback reads
+  `<t3_code_instructions> ## T3 Code intera` — the label is re-derived from the session
+  log: the first human message with the harness blocks stripped, preferring a nested
+  `<user_request>` block (`src/label.mjs`). Cached per session, because it is read on
+  the model-call path.
 - **Composer dock** — when *this session's* main call is queued, a banner above the
   composer shows the queue, position, and elapsed wait, with a Cancel.
 - **Activity panel** — sidebar "Activity" (badge per queue) + a full page: per-queue

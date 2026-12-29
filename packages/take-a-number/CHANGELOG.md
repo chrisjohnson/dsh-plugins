@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-29
+
+### Added
+
+- `instance` config key and `TAN_INSTANCE` override, so a profile that is not the web one can name itself on the board. `deriveInstance` reads `DSH_HOME` alone, which made
+  every instance — the production web profile and the ACP profile an editor drives — register as `dsh/web`.
+- A `queues` entry may now omit `queue`: the provider is gated and the daemon picks the queue. This is what a routed model alias needs (`smart-router`: the daemon resolves the
+  alias to a candidate before admission), and leaving such a provider unmapped silently sent its calls through the admission proxy instead, which hard-queues them under
+  `tan-proxy` — every card read `proxy · <model>` with no session in it at all.
+- `src/label.mjs`: the card label. dsh's session title is used when it is a real title (a rename, or a title provider's); when it is only the deterministic first-message
+  fallback, the label is re-derived from the session log with the harness blocks stripped, preferring a nested `<user_request>` block. Under T3 Code the fallback is
+  `<t3_code_instructions> ## T3 Code intera`, because that is how the harness's own scaffolding starts the first human message.
+
+### Changed
+
+- The lease's `kind` says `subagent` for a call made by a delegated session. dsh still passes no `purpose` on `llm/stream`, so the session header (`origin`,
+  `delegationDepth`) is the only thing that can tell them apart.
+- `gatedStream` takes `gated` (is this provider queued at all) apart from `queueId` (which queue the config named). A caller that passes only `queueId` keeps the old meaning.
+
 ## [0.2.1] - 2026-12-19
 
 ### Fixed
